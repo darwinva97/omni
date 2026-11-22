@@ -181,6 +181,52 @@ run("runtime del motor, de punta a punta", () => {
     await runtime2.stop();
   });
 
+  /** Otro motor con su driver recién creado: lo que hay tras un redespliegue. */
+  async function motorNuevo(): Promise<{ runtime: EngineRuntime; driver: SandboxDriver }> {
+    const driver = new SandboxDriver();
+    const runtime = new EngineRuntime({
+      db: h.db, queue: H.queue, kv: new MemoryKv(), bus: new MemoryBus(),
+      box: new SecretBox(MASTER), storage: await testStorage(),
+      dispatcher: new WebhookDispatcher(H.queue, {
+        endpointsFor: async () => [], recordDelivery: async () => {},
+      }),
+    });
+    runtime.registerDriver(driver);
+    return { runtime, driver };
+  }
+
+  it("si desvinculan el dispositivo, borra las credenciales y reconectar pide QR", async () => {
+    await H.runtime.connect(LINE);
+    await H.driver.scan(asLineId(LINE), "51999888777");
+    await settle(100);
+    await H.driver.simulateDrop(asLineId(LINE), { loggedOut: true });
+
+    await until(async () => {
+      const rows = await h.db.select().from(authStateTable).where(eq(authStateTable.lineId, LINE));
+      return rows.length === 0 ? true : null;
+    }, "las credenciales muertas se borran");
+
+    // Tras un redespliegue el driver no recuerda nada: lo que manda es la base.
+    const { runtime } = await motorNuevo();
+    expect((await runtime.connect(LINE)).state).toBe("awaiting-link");
+    await runtime.stop();
+  });
+
+  it("desvinculada con credenciales aún guardadas, conectar las ignora y pide QR", async () => {
+    // El estado en que se quedaban las líneas antes de borrar al desvincular:
+    // el botón «Conectar» abría con ellas, WhatsApp respondía 401 y no salía QR.
+    await H.runtime.connect(LINE);
+    await H.driver.scan(asLineId(LINE), "51999888777");
+    await settle(100);
+    await h.db.update(lineTable).set({ status: "logged-out" }).where(eq(lineTable.id, LINE));
+
+    const { runtime } = await motorNuevo();
+    expect((await runtime.connect(LINE)).state).toBe("awaiting-link");
+    const rows = await h.db.select().from(authStateTable).where(eq(authStateTable.lineId, LINE));
+    expect(rows).toHaveLength(0);
+    await runtime.stop();
+  });
+
   it("un mensaje entrante se persiste y dispara el webhook firmado", async () => {
     await H.runtime.connect(LINE);
     await H.driver.scan(asLineId(LINE), "51999888777");

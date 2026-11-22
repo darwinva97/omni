@@ -57,6 +57,16 @@ export class GuardadoAgrupado {
     if (this.#sucio) await this.#ciclo();
   }
 
+  /**
+   * Olvida lo pendiente sin guardarlo. Para cuando lo que hay en memoria ya no
+   * vale —el dispositivo fue desvinculado—: guardarlo devolvería a la base unas
+   * credenciales que WhatsApp rechaza. Lo que ya esté en curso termina igual.
+   */
+  descartar(): void {
+    this.#cancelarTemporizador();
+    this.#sucio = false;
+  }
+
   #programar(): void {
     // En curso: al terminar mira si quedó sucio y se reprograma él solo.
     if (this.#temporizador || this.#enCurso) return;

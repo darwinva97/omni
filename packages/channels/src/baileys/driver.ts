@@ -632,6 +632,9 @@ export class BaileysDriver extends EventEmitterBase implements ChannelDriver {
        */
       if (code === DisconnectReason.loggedOut) {
         line.status = { state: "logged-out", reason: "el dispositivo fue desvinculado" };
+        // Un guardado pendiente devolvería a la base las credenciales muertas
+        // justo después de que el motor las borre.
+        line.guardado.descartar();
         await this.emit("session.logged_out", line.orgId, lineId, { code });
         await this.emit("session.status", line.orgId, lineId, { state: "logged-out" });
         return;

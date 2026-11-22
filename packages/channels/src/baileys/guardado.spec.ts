@@ -102,4 +102,15 @@ describe("guardado agrupado de credenciales", () => {
     await esperar(10);
     expect(r.guardados).toEqual([]);
   });
+
+  it("descartar olvida lo pendiente: ni el plazo ni vaciar lo guardan", async () => {
+    // Desvinculado el dispositivo, guardar devolvería a la base credenciales muertas.
+    const { r, guardar } = guardadoLento(1, { valor: 7 });
+    const g = new GuardadoAgrupado(guardar, 5, () => {});
+    g.marcar();
+    g.descartar();
+    await esperar(20);
+    await g.vaciar();
+    expect(r.guardados).toEqual([]);
+  });
 });

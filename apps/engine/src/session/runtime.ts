@@ -234,6 +234,19 @@ export class EngineRuntime {
     if (!line.enabled) throw new OmniError("conflict", `la línea "${lineId}" está deshabilitada`);
     const driver = this.driverFor(line.channelKind);
 
+    /*
+     * Desvinculada, las credenciales guardadas ya no valen: WhatsApp las
+     * rechaza con otro 401 nada más abrir y la línea vuelve a «desvinculada»
+     * sin enseñar nunca el QR. El botón de reconectar parecía no hacer nada.
+     * Se tiran y se enlaza de cero. Solo si el driver no tiene ya un enlace
+     * en marcha: un segundo clic no puede borrar lo que está guardando el
+     * primero.
+     */
+    const enMarcha = driver.status(lineId as LineId).state;
+    if (line.status === "logged-out" && (enMarcha === "logged-out" || enMarcha === "disconnected")) {
+      await this.#olvidarCredenciales(lineId);
+    }
+
     const stored = await this.#deps.db
       .select().from(authStateTable).where(eq(authStateTable.lineId, lineId)).limit(1);
     const sealed = stored[0]?.sealed ?? null;
@@ -269,8 +282,12 @@ export class EngineRuntime {
   /** Desconecta y BORRA las credenciales: el siguiente enlace pedirá QR de nuevo. */
   async logout(lineId: string): Promise<void> {
     await this.disconnect(lineId).catch(() => {});
-    await this.#deps.db.delete(authStateTable).where(eq(authStateTable.lineId, lineId));
+    await this.#olvidarCredenciales(lineId);
     await this.#setStatus(lineId, "logged-out");
+  }
+
+  async #olvidarCredenciales(lineId: string): Promise<void> {
+    await this.#deps.db.delete(authStateTable).where(eq(authStateTable.lineId, lineId));
   }
 
   async status(lineId: string): Promise<LineStatus> {
@@ -806,7 +823,12 @@ export class EngineRuntime {
        * recibía nada.
        */
       if (envelope.event === "session.disconnected") await this.#setStatus(envelope.lineId, "disconnected");
-      if (envelope.event === "session.logged_out") await this.#setStatus(envelope.lineId, "logged-out");
+      if (envelope.event === "session.logged_out") {
+        // Las credenciales murieron con el dispositivo. Guardadas, el
+        // arranque (`resumeAll`) y el siguiente enlace las volvían a probar.
+        await this.#olvidarCredenciales(envelope.lineId);
+        await this.#setStatus(envelope.lineId, "logged-out");
+      }
       if (envelope.event === "session.connected" || envelope.event === "session.status") {
         const data = envelope.data as { state?: string; self?: string };
         if (data.state) await this.#setStatus(envelope.lineId, data.state);
