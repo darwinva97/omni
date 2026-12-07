@@ -292,6 +292,11 @@ export async function buildContainer(config: Config, opts: BuildOptions = {}): P
     for (const f of failed) console.warn(`no se pudo reanudar "${f.lineId}": ${f.reason}`);
   }
 
+  // Una vez por arranque, en segundo plano: no retrasa el servicio.
+  void runtime.repararStickersConAudio()
+    .then((n) => { if (n > 0) console.log(`stickers con audio reparados: ${n}`); })
+    .catch((e: unknown) => console.warn("no se pudieron reparar los stickers con audio", e));
+
   return {
     config, dbh, queue, kv, bus, runtime, dispatcher, sandbox, storage, drivers, plugins,
     conversaciones, automatizaciones,

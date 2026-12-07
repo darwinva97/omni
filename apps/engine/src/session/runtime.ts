@@ -1364,6 +1364,31 @@ export class EngineRuntime {
     return true;
   }
 
+  /**
+   * Repara los stickers con audio que se guardaron como «no compatible».
+   *
+   * Llegan dentro de un envoltorio (`audioStickerMessage`) que Baileys no
+   * conocía, y entre el 4 y el 7 de diciembre de 2026 se guardaron 317 con
+   * tipo `unknown` y sin fichero. El nodo original está entero en `raw`: basta
+   * con darles su tipo y encolar la descarga, que ya sabe desenvolverlo.
+   * Se puede repetir sin miedo: uno ya reparado deja de ser `unknown`.
+   */
+  async repararStickersConAudio(): Promise<number> {
+    const filas = await this.#deps.db
+      .update(messageTable)
+      .set({ kind: "sticker", failureReason: null })
+      .where(and(
+        eq(messageTable.kind, "unknown"),
+        isNull(messageTable.mediaKey),
+        sql`${messageTable.raw} -> 'raw' -> 'message' ? 'audioStickerMessage'`,
+      ))
+      .returning({ lineId: messageTable.lineId, id: messageTable.id });
+    for (const f of filas) {
+      await this.reintentarMedio(f.lineId, f.id).catch(() => false);
+    }
+    return filas.length;
+  }
+
   /** Trae el fichero de un mensaje entrante y lo guarda en el almacén. */
   async #descargarMedio(job: InboundMediaJob): Promise<void> {
     const line = await this.#line(job.lineId);

@@ -627,6 +627,33 @@ run("lo pendiente que WhatsApp entrega otra vez al reconectar", () => {
   });
 });
 
+run("stickers con audio guardados como no compatibles", () => {
+  it("se reparan: pasan a sticker y se encola su descarga", async () => {
+    const raw = {
+      key: { id: "SBX-sticker-audio", remoteJid: "51900222111@s.whatsapp.net", fromMe: false },
+      raw: {
+        key: { id: "SBX-sticker-audio", remoteJid: "51900222111@s.whatsapp.net", fromMe: false },
+        message: {
+          audioStickerMessage: {
+            message: { stickerMessage: { mimetype: "image/webp", audioMessage: { seconds: 5 } } },
+          },
+        },
+      },
+    };
+    await dbh.sql`
+      INSERT INTO message (id, timestamp, line_id, chat_id, provider_message_id, sender_address,
+                           from_me, kind, raw, state)
+      VALUES ('m-sticker-audio', now(), ${LINE}, '51900222111@s.whatsapp.net', 'SBX-sticker-audio',
+              '51900222111@s.whatsapp.net', false, 'unknown', ${JSON.stringify(raw)}::jsonb, 'delivered')`;
+
+    expect(await container.runtime.repararStickersConAudio()).toBe(1);
+    const [fila] = await dbh.sql`SELECT kind FROM message WHERE id = 'm-sticker-audio'`;
+    expect(fila?.["kind"]).toBe("sticker");
+    // Repetirlo no vuelve a tocar nada.
+    expect(await container.runtime.repararStickersConAudio()).toBe(0);
+  });
+});
+
 run("lo escrito desde el teléfono", () => {
   const CHAT_TEL = "51900777111@s.whatsapp.net";
 

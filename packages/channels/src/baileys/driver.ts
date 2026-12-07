@@ -376,6 +376,7 @@ export class BaileysDriver extends EventEmitterBase implements ChannelDriver {
        * lista y marcándolas sin leer.
        */
       for (const m of messages) {
+        desenvolverStickerConAudio(m);
         if (type !== "notify" && !m.key.fromMe && !esPendienteRecibido(m, line)) continue;
         void this.#onMessage(lineId, line, m);
       }
@@ -1269,6 +1270,8 @@ export class BaileysDriver extends EventEmitterBase implements ChannelDriver {
     // La ingesta guarda el sobre entero; el mensaje de Baileys va dentro.
     const m = (mensaje && "raw" in mensaje ? mensaje.raw : mensaje) as WAMessage | null;
     if (!m?.message) return null;
+    // Los guardados antes de saber desenvolverlo llegan aquí todavía envueltos.
+    desenvolverStickerConAudio(m);
 
     const tipo = messageKind(m);
     if (!["image", "video", "audio", "document", "sticker"].includes(tipo)) return null;
@@ -1638,6 +1641,24 @@ export function ackToState(status: number | null | undefined): DeliveryState | n
  * crece con cada versión del protocolo —en la instalada ya son nueve— y la
  * nuestra se quedaría atrás en silencio.
  */
+/**
+ * Saca el sticker con audio de su envoltorio.
+ *
+ * WhatsApp los manda como `audioStickerMessage: { message: { stickerMessage } }`,
+ * y dentro va un sticker de siempre con su `audioMessage`. Baileys 7.1.1 aún
+ * no conoce ese envoltorio, así que se quedaba arriba y el mensaje salía como
+ * «Mensaje no compatible»: 317 entre el 4 y el 7 de diciembre de 2026. Se
+ * cambia en el propio mensaje, al llegar, para que todo lo demás —el tipo, la
+ * descarga, la cita, lo que se guarda— vea un sticker normal.
+ */
+export function desenvolverStickerConAudio(m: { message?: unknown }): void {
+  const msg = m.message as Record<string, unknown> | null | undefined;
+  const sobre = msg?.["audioStickerMessage"] as { message?: Record<string, unknown> } | undefined;
+  if (!msg || !sobre?.message) return;
+  const { audioStickerMessage: _, ...resto } = msg;
+  m.message = { ...resto, ...sobre.message };
+}
+
 function contenido(m: WAMessage): Record<string, unknown> | null {
   const normalizado = normalizeMessageContent(m.message ?? undefined);
   return (normalizado as Record<string, unknown> | undefined) ?? null;
