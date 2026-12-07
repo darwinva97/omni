@@ -1386,6 +1386,22 @@ export class EngineRuntime {
       ...(medio.fileName ? { fileName: medio.fileName } : {}),
     });
 
+    /*
+     * El sonido de un sticker con audio es un segundo fichero. Se guarda al
+     * lado del sticker y se apunta en `media_meta`, que es justo para lo que
+     * acompaña al fichero principal.
+     */
+    const audio = medio.audio
+      ? await this.#deps.storage.put(
+        mediaKey({ orgId: job.orgId, lineId: job.lineId, messageId: `${job.providerMessageId}-audio` }),
+        medio.audio.bytes,
+        { mimeType: medio.audio.mimeType },
+      ).then((g) => ({
+        key: g.key, mimeType: medio.audio!.mimeType, size: g.size,
+        ...(medio.audio!.seconds ? { seconds: medio.audio!.seconds } : {}),
+      }))
+      : null;
+
     await this.#deps.db
       .update(messageTable)
       .set({
@@ -1393,6 +1409,7 @@ export class EngineRuntime {
         mediaMime: medio.mimeType,
         mediaSize: guardado.size,
         mediaFileName: medio.fileName ?? null,
+        ...(audio ? { mediaMeta: { audio } } : {}),
         failureReason: null,
       })
       .where(and(
@@ -1419,6 +1436,15 @@ export class EngineRuntime {
         mimeType: medio.mimeType,
         fileName: medio.fileName ?? null,
         size: guardado.size,
+        ...(audio
+          ? {
+              audio: {
+                url: await this.#deps.storage.signedUrl(audio.key, 3600),
+                mimeType: audio.mimeType,
+                seconds: audio.seconds ?? null,
+              },
+            }
+          : {}),
       },
     });
   }
@@ -1689,7 +1715,7 @@ export class EngineRuntime {
       }
     }
 
-    await this.#deps.db
+    const insertado = await this.#deps.db
       .insert(messageTable)
       .values({
         id: `m-${envelope.lineId}-${d.key.id}`, timestamp: when,
@@ -1708,7 +1734,17 @@ export class EngineRuntime {
         state: propio ? "sent" : "delivered",
         raw: envelope.data as never,
       })
-      .onConflictDoNothing();
+      .onConflictDoNothing()
+      .returning({ id: messageTable.id });
+
+    /*
+     * Un mensaje que YA estaba no cuenta otra vez.
+     *
+     * Al reconectar, WhatsApp vuelve a entregar lo que tenía pendiente, y una
+     * parte puede haber llegado ya. Sin esto, cada repetición sumaba un «sin
+     * leer» y volvía a subir la conversación en la lista.
+     */
+    if (insertado.length === 0) return;
 
     /*
      * Una encuesta deja además su propia fila.
@@ -1773,7 +1809,14 @@ export class EngineRuntime {
       .onConflictDoUpdate({
         target: [chatTable.lineId, chatTable.address],
         set: {
-          lastMessageAt: when,
+          /*
+           * La más reciente, no la última en llegar: lo pendiente de una
+           * reconexión llega tarde y con su hora de verdad, que puede ser
+           * anterior a lo que ya hay.
+           */
+          // En SQL a mano un `Date` viaja como su `toString()`, que Postgres no
+          // lee: se pasa en ISO y con su tipo.
+          lastMessageAt: sql`GREATEST(${chatTable.lastMessageAt}, ${when.toISOString()}::timestamptz)`,
           /*
            * Lo propio no suma pendientes: lo escribiste tú. Y además los PONE A
            * CERO, porque escribir desde el teléfono significa que ya has leído

@@ -16,3 +16,12 @@ allowBuilds:
 
 ignoredBuiltDependencies:
   - esbuild
+
+minimumReleaseAgeExclude:
+  - baileys@7.1.1
+  - protococktail@2.1057646942.0
+
+# Los stickers con audio (StickerMessage.audioMessage) llegan con esta revisión
+# del protocolo; la que pide baileys 7.1.1 por defecto es anterior.
+overrides:
+  protococktail: 2.1057646942.0

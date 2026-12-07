@@ -600,7 +600,10 @@ describe("driver de Baileys: ingesta", () => {
   it("ignora los mensajes que no son notificaciones nuevas", async () => {
     // `append` es historial que llega al sincronizar: tratarlo como entrante
     // dispararía respuestas automáticas a conversaciones de hace meses.
+    // Una vez puesto al día el socket: lo PENDIENTE también llega como
+    // `append`, y eso sí se guarda (ver `pendientes.spec.ts`).
     const { fake, eventos } = await conectado();
+    fake.emitNodo("CB:ib,,offline");
     fake.emitRaw("messages.upsert", {
       type: "append",
       messages: [{ key: { id: "VIEJO", remoteJid: "x@s.whatsapp.net", fromMe: false }, message: { conversation: "antiguo" } }],
@@ -868,6 +871,8 @@ describe("lo escrito desde otro dispositivo", () => {
       config: { orgId: "org1" },
     });
     fake.emitConnection({ connection: "open" });
+    // Ya puesto al día: lo pendiente, que también es `append`, va aparte.
+    fake.emitNodo("CB:ib,,offline");
     await new Promise((r) => setTimeout(r, 10));
 
     fake.emitRaw("messages.upsert", {

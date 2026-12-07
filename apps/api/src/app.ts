@@ -39,6 +39,28 @@ async function urlDeAvatar(container: Container, key: string | null | undefined)
 /** Cuánto vale una URL de medio. Lo justo para abrir la conversación y verla. */
 const MEDIA_URL_TTL = 3600;
 
+/**
+ * El sonido de un sticker con audio, firmado como el sticker.
+ *
+ * Va en `media_meta.audio` porque es un segundo fichero del mismo mensaje.
+ * Devuelve un objeto para esparcir: vacío si el mensaje no lo tiene.
+ */
+async function audioDeSticker(
+  container: Container, meta: Record<string, unknown> | null | undefined,
+): Promise<{ audio?: { url: string; mimeType: string; seconds: number | null } }> {
+  const audio = meta?.["audio"] as { key?: unknown; mimeType?: unknown; seconds?: unknown } | undefined;
+  if (typeof audio?.key !== "string") return {};
+  const url = await container.storage.signedUrl(audio.key, MEDIA_URL_TTL).catch(() => null);
+  if (!url) return {};
+  return {
+    audio: {
+      url,
+      mimeType: typeof audio.mimeType === "string" ? audio.mimeType : "audio/ogg",
+      seconds: typeof audio.seconds === "number" ? audio.seconds : null,
+    },
+  };
+}
+
 /** Los tipos de mensaje que llevan fichero; para saber si un hueco es un fallo. */
 const MEDIA_KINDS_API = new Set(["image", "video", "audio", "document", "sticker"]);
 
@@ -105,6 +127,12 @@ const MensajeSchema = z.object({
     mimeType: z.string(),
     fileName: z.string().nullable(),
     size: z.number().nullable(),
+    /** El sonido de un sticker con audio. Solo lo lleva un sticker que suena. */
+    audio: z.object({
+      url: z.string(),
+      mimeType: z.string(),
+      seconds: z.number().nullable(),
+    }).optional(),
   }).nullable(),
   /** Por qué no hay fichero, cuando debería haberlo. */
   mediaError: z.string().nullable(),
@@ -1518,6 +1546,7 @@ export function createApp(container: Container, opts: AppOptions = {}): OpenAPIH
               mimeType: r.mediaMime ?? "application/octet-stream",
               fileName: r.mediaFileName,
               size: r.mediaSize,
+              ...await audioDeSticker(container, r.mediaMeta),
             }
           : null,
         /*

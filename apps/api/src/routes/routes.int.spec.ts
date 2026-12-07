@@ -594,6 +594,39 @@ run("nombres de conversaciones", () => {
   });
 });
 
+run("lo pendiente que WhatsApp entrega otra vez al reconectar", () => {
+  const CHAT_REP = "51900333222@s.whatsapp.net";
+  const estado = async () => (await j<{ data: { unreadCount: number; lastMessageAt: string | null } }>(
+    await call(`/v1/lines/${LINE}/chats/${enc(CHAT_REP)}`))).data;
+
+  it("un mensaje repetido no suma otro «sin leer»", async () => {
+    const mensaje = {
+      key: { id: "SBX-rep-1", remoteJid: CHAT_REP, fromMe: false },
+      kind: "text", text: "llegó dos veces", timestamp: Date.now(),
+    };
+    await container.runtime.publish("message.received", LINE, mensaje);
+    await new Promise((r) => setTimeout(r, 500));
+    expect((await estado()).unreadCount).toBe(1);
+
+    await container.runtime.publish("message.received", LINE, mensaje);
+    await new Promise((r) => setTimeout(r, 500));
+    expect((await estado()).unreadCount).toBe(1);
+  });
+
+  it("un pendiente antiguo no hace retroceder la hora de la conversación", async () => {
+    const antes = (await estado()).lastMessageAt;
+    await container.runtime.publish("message.received", LINE, {
+      key: { id: "SBX-rep-viejo", remoteJid: CHAT_REP, fromMe: false },
+      kind: "text", text: "de hace dos días", timestamp: Date.now() - 2 * 24 * 3600_000,
+    });
+    await new Promise((r) => setTimeout(r, 500));
+    const despues = await estado();
+    expect(despues.lastMessageAt).toBe(antes);
+    // Pero sí se guarda y cuenta: es un mensaje que no habías visto.
+    expect(despues.unreadCount).toBe(2);
+  });
+});
+
 run("lo escrito desde el teléfono", () => {
   const CHAT_TEL = "51900777111@s.whatsapp.net";
 

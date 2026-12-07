@@ -3,7 +3,7 @@ import { Boom } from "@hapi/boom";
 import makeWASocket, {
   type Contact as Contacto,
   Browsers, decryptPollVote, DisconnectReason, downloadMediaMessage,
-  fetchLatestBaileysVersion, generateMessageIDV2, getContentType, getKeyAuthor, isJidGroup,
+  fetchLatestBaileysVersion, fetchLatestWaWebVersion, generateMessageIDV2, getContentType, getKeyAuthor, isJidGroup,
   jidNormalizedUser, normalizeMessageContent, proto,
   type WAMessage, type WASocket,
 } from "baileys";
@@ -23,6 +23,7 @@ import { GuardadoAgrupado } from "./guardado.js";
 import { silenciarSecretosDeLibsignal } from "./silenciar-libsignal.js";
 import { toBaileysContent } from "./content.js";
 import { ColaEnSerie, fundirPorClave, procesarPorLotes } from "./por-lotes.js";
+import { seguirPidiendoPendientes, type Pendientes } from "./pendientes.js";
 
 /**
  * Driver de WhatsApp sobre Baileys.
@@ -115,6 +116,8 @@ interface LineRuntime {
    */
   readonly agenda: ColaEnSerie;
   readonly chats: ColaEnSerie;
+  /** La puesta al día del socket actual. Ver `pendientes.ts`. */
+  pendientes: Pendientes | null;
 }
 
 export type SocketFactory = (opts: Parameters<typeof makeWASocket>[0]) => WASocket;
@@ -183,7 +186,7 @@ export class BaileysDriver extends EventEmitterBase implements ChannelDriver {
     // Antes de que Baileys abra nada: ver `silenciar-libsignal.ts`.
     silenciarSecretosDeLibsignal();
     this.#make = opts.makeSocket ?? ((o) => makeWASocket(o));
-    this.#fetchVersion = opts.fetchVersion ?? fetchLatestBaileysVersion;
+    this.#fetchVersion = opts.fetchVersion ?? versionDeWhatsAppWeb;
     this.#reconnectBaseMs = opts.reconnectBaseMs ?? 2000;
     this.#reconnectMaxMs = opts.reconnectMaxMs ?? 5 * 60_000;
     this.#maxAttempts = opts.maxReconnectAttempts ?? 5;
@@ -260,6 +263,7 @@ export class BaileysDriver extends EventEmitterBase implements ChannelDriver {
       seguidas: new Map(),
       agenda: existente?.agenda ?? new ColaEnSerie(),
       chats: existente?.chats ?? new ColaEnSerie(),
+      pendientes: null,
     };
     this.#lines.set(req.lineId, line);
 
@@ -327,6 +331,11 @@ export class BaileysDriver extends EventEmitterBase implements ChannelDriver {
     } as Parameters<typeof makeWASocket>[0]);
 
     line.socket = socket;
+    // La puesta al día es de cada socket: la del anterior ya no pide nada.
+    line.pendientes?.parar();
+    line.pendientes = seguirPidiendoPendientes(socket as never, {
+      avisar: (detalle, msg) => this.#logger?.info({ lineId, ...detalle }, msg),
+    });
     // Un socket nuevo nace fuera de línea y sin seguir a nadie: lo anterior
     // era del socket viejo, y darlo por vigente dejaría de pedirlo.
     if (line.enLinea) clearTimeout(line.enLinea.temporizador);
@@ -367,7 +376,7 @@ export class BaileysDriver extends EventEmitterBase implements ChannelDriver {
        * lista y marcándolas sin leer.
        */
       for (const m of messages) {
-        if (type !== "notify" && !m.key.fromMe) continue;
+        if (type !== "notify" && !m.key.fromMe && !esPendienteRecibido(m, line)) continue;
         void this.#onMessage(lineId, line, m);
       }
     });
@@ -623,6 +632,7 @@ export class BaileysDriver extends EventEmitterBase implements ChannelDriver {
     }
 
     if (update.connection === "close") {
+      line.pendientes?.parar();
       const code = (update.lastDisconnect?.error as Boom | undefined)?.output?.statusCode;
 
       /*
@@ -699,6 +709,7 @@ export class BaileysDriver extends EventEmitterBase implements ChannelDriver {
     line.reintento = null;
     if (line.enLinea) clearTimeout(line.enLinea.temporizador);
     line.enLinea = null;
+    line.pendientes?.parar();
     try {
       line.socket?.end(undefined);
     } catch { /* ya estaba cerrado */ }
@@ -1318,13 +1329,47 @@ export class BaileysDriver extends EventEmitterBase implements ChannelDriver {
     const info =
       contenido.imageMessage ?? contenido.videoMessage ?? contenido.audioMessage ??
       contenido.documentMessage ?? contenido.stickerMessage;
+    const audio = await this.#audioDeSticker(m, contenido.stickerMessage, socket);
     return {
       bytes,
       mimeType: info?.mimetype ?? "application/octet-stream",
       ...(contenido.documentMessage?.fileName
         ? { fileName: contenido.documentMessage.fileName }
         : {}),
+      ...(audio ? { audio } : {}),
     };
+  }
+
+  /**
+   * El sonido de un sticker con audio.
+   *
+   * WhatsApp añadió en diciembre de 2026 stickers que suenan: la imagen va en
+   * el sticker de siempre y el sonido en un `audioMessage` DENTRO de él, con
+   * su propia clave y su propio fichero. Se baja como cualquier audio. Si
+   * falla, el sticker se queda igual, sin sonido: no se pierde la imagen por
+   * culpa del audio.
+   */
+  async #audioDeSticker(
+    m: WAMessage, sticker: proto.Message.IStickerMessage | null | undefined, socket: WASocket,
+  ): Promise<DownloadedMedia["audio"] | null> {
+    const nodo = sticker?.audioMessage;
+    if (!nodo?.directPath && !nodo?.url) return null;
+    try {
+      const comoAudio = { key: m.key, message: { audioMessage: nodo } } as WAMessage;
+      const host = hostDeMedio(nodo.url);
+      const bytes = await downloadMediaMessage(comoAudio, "buffer", { host }, {
+        logger: REGISTRO_MUDO,
+        reuploadRequest: socket.updateMediaMessage,
+      });
+      return {
+        bytes: new Uint8Array(bytes),
+        mimeType: nodo.mimetype ?? "audio/ogg; codecs=opus",
+        ...(nodo.seconds ? { seconds: nodo.seconds } : {}),
+      };
+    } catch (e) {
+      this.#logger?.warn({ err: (e as Error)?.message }, "no se pudo bajar el audio del sticker");
+      return null;
+    }
   }
 
   // ---------------------------------------------------------------- comunidades
@@ -2018,6 +2063,39 @@ export function hostDeMedio(url: string | null | undefined): string {
   } catch {
     return HOST_DE_MEDIOS;
   }
+}
+
+/**
+ * Un mensaje AJENO que llega como `append` porque estaba pendiente.
+ *
+ * Lo que se guardó mientras el dispositivo no estaba viene marcado `offline`,
+ * y Baileys lo entrega como `append`. Son mensajes nuevos de verdad: tirarlos
+ * —lo que se hacía con todo `append` ajeno, para no reingerir historial— era
+ * perder todo lo que llegaba durante una reconexión.
+ *
+ * Solo se aceptan mientras el socket se está poniendo al día, con contenido
+ * —los avisos de grupo («se unió», «salió») también llegan como `append` y no
+ * son mensajes— y fuera de los canales, que rellenan con publicaciones viejas.
+ */
+function esPendienteRecibido(m: WAMessage, line: LineRuntime): boolean {
+  if (!line.pendientes?.recuperando()) return false;
+  if (!m.message || m.messageStubType) return false;
+  return !String(m.key.remoteJid ?? "").endsWith("@newsletter");
+}
+
+/**
+ * La versión de WhatsApp Web, preguntada a WhatsApp.
+ *
+ * `fetchLatestBaileysVersion` la lee de un fichero del repositorio de Baileys
+ * en GitHub. A primeros de diciembre de 2026 ese fichero cambió de sitio, la
+ * consulta daba 404 y se conectaba con la versión que trae la librería, que
+ * WhatsApp ya no aceptaba (405). Se pregunta primero a WhatsApp Web y, si no
+ * contesta, a GitHub. Las dos devuelven la de la librería si fallan.
+ */
+async function versionDeWhatsAppWeb(): ReturnType<typeof fetchLatestBaileysVersion> {
+  const deWhatsApp = await fetchLatestWaWebVersion().catch(() => null);
+  if (deWhatsApp?.isLatest) return deWhatsApp as Awaited<ReturnType<typeof fetchLatestBaileysVersion>>;
+  return fetchLatestBaileysVersion();
 }
 
 /** El nodo del fichero de un mensaje: imagen, vídeo, audio, documento o sticker. */

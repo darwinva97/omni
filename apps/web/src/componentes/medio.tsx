@@ -1,5 +1,6 @@
 import type { Medio } from "@/lib/api";
 import { IconoDocumento } from "./iconos";
+import { StickerConSonido } from "./sticker-con-sonido";
 import { tamano } from "@/lib/formato";
 
 /**
@@ -50,6 +51,7 @@ export function Medio({ kind, medio, error, onReintentar }: {
   }
 
   if (kind === "sticker") {
+    if (medio.audio) return <StickerConSonido src={medio.url} audio={medio.audio} />;
     return (
       <img
         src={medio.url}

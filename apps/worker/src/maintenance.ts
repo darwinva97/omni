@@ -48,7 +48,8 @@ export async function runMaintenance(
   // borra el barrido de almacenamiento, que sabe de claves y no de SQL.
   const caducados = await db
     .update(messageTable)
-    .set({ mediaKey: null, mediaMime: null, mediaSize: null, mediaFileName: null })
+    // `mediaMeta` lleva el sonido de un sticker con audio: caduca con él.
+    .set({ mediaKey: null, mediaMime: null, mediaSize: null, mediaFileName: null, mediaMeta: null })
     .where(lt(messageTable.mediaRetainUntil, new Date(ahora)))
     .returning({ id: messageTable.id });
 

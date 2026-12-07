@@ -20,7 +20,7 @@
     "@omni/shared": "workspace:*",
     "@omni/storage": "workspace:*",
     "audio-decode": "^2.2.3",
-    "baileys": "7.0.0-rc14",
+    "baileys": "7.1.1",
     "imapflow": "^2.1.2",
     "mailparser": "^3.9.31",
     "nodemailer": "^10.0.12",

@@ -220,6 +220,15 @@ export interface DownloadedMedia {
   readonly bytes: Uint8Array;
   readonly mimeType: string;
   readonly fileName?: string;
+  /**
+   * El sonido de un sticker con audio: un segundo fichero que va dentro del
+   * mismo mensaje. Solo lo trae un sticker que suena.
+   */
+  readonly audio?: {
+    readonly bytes: Uint8Array;
+    readonly mimeType: string;
+    readonly seconds?: number;
+  };
 }
 
 export interface CommunityMetadata {

@@ -146,6 +146,8 @@ export interface Lista {
 
 export interface Medio {
   url: string; mimeType: string; fileName: string | null; size: number | null;
+  /** El sonido de un sticker con audio. */
+  audio?: { url: string; mimeType: string; seconds: number | null };
 }
 
 export interface Mensaje {

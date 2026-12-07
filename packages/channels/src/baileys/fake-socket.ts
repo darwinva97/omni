@@ -17,6 +17,10 @@ export interface FakeSocketControl {
   /** Empuja una actualización de conexión, como haría Baileys. */
   emitConnection(update: { connection?: string; qr?: string; lastDisconnect?: { error?: Error } }): void;
   emitRaw(event: string, payload: unknown): void;
+  /** Un nodo del protocolo que llega por el websocket (`CB:ib,,offline`...). */
+  emitNodo(evento: string): void;
+  /** Lo enviado con `sendNode`: las peticiones de bajo nivel, como los lotes pendientes. */
+  readonly nodos: { tag: string; attrs: Record<string, string>; content?: unknown }[];
   /** Todo lo enviado, para poder afirmar sobre ello. */
   readonly sent: { jid: string; content: unknown; options?: unknown }[];
   /** Lo que salió por `relayMessage`, ya como mensaje del protocolo. */
@@ -42,6 +46,7 @@ export function createFakeSocket(
 ): FakeSocketControl {
   const ev = new EventEmitter();
   ev.setMaxListeners(100);
+  const ws = new EventEmitter();
 
   const control: FakeSocketControl = {
     sent: [],
@@ -62,6 +67,8 @@ export function createFakeSocket(
     socket: null as unknown as WASocket,
     emitConnection: (update) => ev.emit("connection.update", update),
     emitRaw: (event, payload) => ev.emit(event, payload),
+    emitNodo: (evento) => ws.emit(evento, {}),
+    nodos: [],
   };
 
   let contador = 0;
@@ -76,6 +83,10 @@ export function createFakeSocket(
     user: user ?? { id: "51999888777:1@s.whatsapp.net", name: "Prueba" },
     authState: { creds: {}, keys: {} },
     end: () => { ev.removeAllListeners(); },
+    ws,
+    sendNode: async (nodo: { tag: string; attrs: Record<string, string>; content?: unknown }) => {
+      control.nodos.push(nodo);
+    },
     sendMessage: async (jid: string, content: unknown, options?: unknown) => {
       if (control.failWith) throw control.failWith;
       control.sent.push({ jid, content, options });
