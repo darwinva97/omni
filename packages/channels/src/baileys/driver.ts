@@ -4,7 +4,7 @@ import makeWASocket, {
   type Contact as Contacto, type GroupMetadata as MetadatosDeGrupo,
   Browsers, DisconnectReason, downloadMediaMessage,
   fetchLatestBaileysVersion, fetchLatestWaWebVersion, generateMessageIDV2, getMessageSecret, isJidGroup,
-  isJidStatusBroadcast, jidNormalizedUser, messageSecretCrypto, normalizeMessageContent, proto,
+  isJidNewsletter, isJidStatusBroadcast, jidNormalizedUser, messageSecretCrypto, normalizeMessageContent, proto,
   type WAMessage, type WAMessageKey, type WASocket,
 } from "baileys";
 import {
@@ -133,6 +133,8 @@ interface LineRuntime {
   readonly originales: MapaAcotado<string, { m: WAMessage; hasta: number }>;
   /** Votos, reacciones y ediciones cifrados que llegaron antes que su mensaje. */
   readonly huerfanos: MapaAcotado<string, WAMessage[]>;
+  /** De los que no se pudieron descifrar, su hora. La copia que se pide viene con la de ahora. */
+  readonly sinAbrir: MapaAcotado<string, WAMessage["messageTimestamp"]>;
   /** La puesta al día del socket actual. Ver `pendientes.ts`. */
   pendientes: Pendientes | null;
 }
@@ -291,6 +293,7 @@ export class BaileysDriver extends EventEmitterBase implements ChannelDriver {
       grupos: new MapaAcotado(500),
       originales: new MapaAcotado(64),
       huerfanos: existente?.huerfanos ?? new MapaAcotado(500),
+      sinAbrir: existente?.sinAbrir ?? new MapaAcotado(50_000),
       pendientes: null,
     };
     this.#lines.set(req.lineId, line);
@@ -574,22 +577,28 @@ export class BaileysDriver extends EventEmitterBase implements ChannelDriver {
      * escuchar esto, una cuenta puede tener ciento sesenta contactos conocidos
      * y ni un solo nombre de los que su dueño les puso.
      *
-     * Los MENSAJES del volcado no se ingieren, y así se queda: son
-     * conversaciones viejas, y pasarlas por la ingesta las subiría en la
-     * lista, las marcaría sin leer y dispararía automatizaciones y webhooks
-     * como si acabaran de llegar.
-     *
-     * Pero cada uno trae sus reacciones y sus votos COMO ESTÁN en el teléfono,
-     * y eso sí se aprovecha: corrige lo que se perdió mientras la línea no
-     * estaba. Va detrás de la agenda, que es la que dice qué LID es de quién.
+     * Los MENSAJES del volcado no pasan por la ingesta, y así se queda: los
+     * marcaría sin leer y dispararía automatizaciones y webhooks como si
+     * acabaran de llegar. Se le dan al motor aparte: los que falten —lo que
+     * pasó mientras la línea no estaba— entran callados, y de los que ya están
+     * se corrigen sus reacciones y sus votos, que vienen COMO ESTÁN en el
+     * teléfono. Va detrás de la agenda, que es la que dice qué LID es de quién.
      */
-    ev.on("messaging-history.set", ({ contacts, lidPnMappings, messages }) => {
+    ev.on("messaging-history.set", ({ contacts, lidPnMappings, messages, syncType }) => {
       anotarAgenda(contacts ?? [], lidPnMappings ?? []);
       const { reconcile } = line.req;
       if (!reconcile) return;
       const yo = this.#yo(line);
-      const fotos = (messages ?? []).flatMap((m) => fotoDe(m, yo) ?? []);
-      if (fotos.length > 0) void line.agenda.encolar(() => reconcile(fotos));
+      const fotos = (messages ?? []).flatMap((m) => {
+        // En el historial, quién escribió en un grupo va fuera de la clave.
+        if (m.participant && !m.key.participant) m.key.participant = m.participant;
+        const foto = fotoDe(m, yo);
+        const message = esDelHistorial(m, yo) ? this.#sobre(line, m) : undefined;
+        return foto || message
+          ? [{ id: m.key.id!, chat: m.key.remoteJid!, ...foto, ...(message ? { message } : {}) }] : [];
+      });
+      const requested = syncType === proto.HistorySync.HistorySyncType.ON_DEMAND;
+      if (fotos.length > 0) void line.agenda.encolar(() => reconcile(fotos, { requested }));
     });
 
     /*
@@ -856,6 +865,22 @@ export class BaileysDriver extends EventEmitterBase implements ChannelDriver {
     if (!m.key.remoteJid) return;
 
     /*
+     * Uno que no se pudo descifrar. Baileys ya ha pedido que lo repitan, y la
+     * copia llega con la hora de AHORA: sin recordar la suya, lo que se escribió
+     * hace diez días salía como recién escrito.
+     */
+    const id = m.key.id ?? "";
+    if (m.messageStubType === proto.WebMessageInfo.StubType.CIPHERTEXT) {
+      if (!line.sinAbrir.has(id)) line.sinAbrir.set(id, m.messageTimestamp);
+      return;
+    }
+    const suHora = line.sinAbrir.get(id);
+    if (suHora) {
+      m.messageTimestamp = suHora;
+      line.sinAbrir.delete(id);
+    }
+
+    /*
      * Una reacción, un voto, una edición o una retirada NO es un mensaje: es un
      * cambio en otro. Se entrega como lo que es y no sigue. Guardarlos como
      * filas propias llenaba el hilo —una encuesta en un grupo de cincuenta
@@ -880,8 +905,31 @@ export class BaileysDriver extends EventEmitterBase implements ChannelDriver {
      * «mensaje no compatible»: eran la mitad de los que salían así.
      */
     if (esVacio(m)) return;
+    const payload = this.#sobre(line, m);
+    if (!m.key.fromMe) {
+      await this.emit("message.received", line.orgId, lineId, payload);
+    } else {
+      await this.emit("message.sent", line.orgId, lineId, payload);
+    }
+
+    if (m.key.fromMe && m.userReceipt?.length) {
+      this.#acusar(lineId, line, m.userReceipt.map((r) => ({
+        key: m.key, estado: estadoDeRecibo(r), at: horaDeRecibo(r), de: r.userJid ?? undefined,
+      })));
+    }
+
+    // Lo que lo estaba esperando para poder abrirse.
+    const esperaban = m.key.id ? line.huerfanos.get(m.key.id) : undefined;
+    if (esperaban) {
+      line.huerfanos.delete(m.key.id!);
+      for (const h of esperaban) await this.#abrir(lineId, line, h);
+    }
+  }
+
+  /** Lo que se cuenta de un mensaje: su clave, qué dice y el nodo original. */
+  #sobre(line: LineRuntime, m: WAMessage) {
     const clientMessageId = m.key.id ? line.porProveedor.get(m.key.id) : undefined;
-    const payload = {
+    return {
       key: normalizeKey(m.key),
       pushName: m.pushName ?? null,
       kind: messageKind(m),
@@ -905,24 +953,6 @@ export class BaileysDriver extends EventEmitterBase implements ChannelDriver {
       ...(m.key.fromMe && ackToState(m.status) ? { state: ackToState(m.status) } : {}),
       raw: m,
     };
-    if (!m.key.fromMe) {
-      await this.emit("message.received", line.orgId, lineId, payload);
-    } else {
-      await this.emit("message.sent", line.orgId, lineId, payload);
-    }
-
-    if (m.key.fromMe && m.userReceipt?.length) {
-      this.#acusar(lineId, line, m.userReceipt.map((r) => ({
-        key: m.key, estado: estadoDeRecibo(r), at: horaDeRecibo(r), de: r.userJid ?? undefined,
-      })));
-    }
-
-    // Lo que lo estaba esperando para poder abrirse.
-    const esperaban = m.key.id ? line.huerfanos.get(m.key.id) : undefined;
-    if (esperaban) {
-      line.huerfanos.delete(m.key.id!);
-      for (const h of esperaban) await this.#abrir(lineId, line, h);
-    }
   }
 
   async #contar(lineId: string, line: LineRuntime, hecho: Hecho): Promise<void> {
@@ -1773,10 +1803,16 @@ export class BaileysDriver extends EventEmitterBase implements ChannelDriver {
     await socket.rejectCall(callId, from.value);
   }
 
-  async fetchHistory(lineId: LineId, chat: Address, before: number, count: number): Promise<void> {
+  /**
+   * El teléfono contesta con los `count` anteriores a un mensaje CONCRETO, y
+   * llegan como el resto del historial. Sin decirle cuál no contesta nada.
+   */
+  async fetchHistory(
+    lineId: LineId, chat: Address, before: number, count: number, from?: MessageTarget,
+  ): Promise<void> {
     const { socket } = this.#require(lineId);
-    const oldest = { id: "", remoteJid: chat.value, fromMe: false };
-    await socket.fetchMessageHistory(count, oldest, Math.floor(before / 1000) as never);
+    const key = from ? claveDe(chat, from) : { id: "", remoteJid: chat.value, fromMe: false };
+    await socket.fetchMessageHistory(count, key, before as never);
   }
 }
 
@@ -1822,21 +1858,20 @@ function motivoDeRechazo(partes: readonly (string | null)[] | null | undefined):
 }
 
 /**
- * Un mensaje AJENO que llega como `append` porque estaba pendiente.
+ * Si un `append` es algo que WhatsApp guardó mientras la línea no estaba.
  *
- * Lo que se guardó mientras el dispositivo no estaba viene marcado `offline`,
- * y Baileys lo entrega como `append`. Son mensajes nuevos de verdad: tirarlos
- * —lo que se hacía con todo `append` ajeno, para no reingerir historial— era
- * perder todo lo que llegaba durante una reconexión.
- *
- * Solo se aceptan mientras el socket se está poniendo al día, con contenido
- * —los avisos de grupo («se unió», «salió») también llegan como `append` y no
- * son mensajes— y fuera de los canales, que rellenan con publicaciones viejas.
+ * Fuera de los canales, que rellenan con publicaciones viejas. Ver
+ * `pendientes.ts`.
  */
 function esPendienteRecibido(m: WAMessage, line: LineRuntime): boolean {
-  if (!line.pendientes?.recuperando()) return false;
-  if (!m.message || m.messageStubType) return false;
-  return !String(m.key.remoteJid ?? "").endsWith("@newsletter");
+  return (line.pendientes?.loEra(m.key.id) ?? false) && !isJidNewsletter(m.key.remoteJid ?? undefined);
+}
+
+/** Si algo del historial es un mensaje que enseñar: ni un estado, ni un canal, ni un cambio en otro. */
+function esDelHistorial(m: WAMessage, yo: Yo): boolean {
+  const chat = m.key.remoteJid ?? undefined;
+  return Boolean(m.key.id && chat && m.message) && !isJidStatusBroadcast(chat!) && !isJidNewsletter(chat)
+    && leerALaVista(m, yo) === undefined && !esCifrado(m) && !esVacio(m);
 }
 
 /**

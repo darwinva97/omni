@@ -584,9 +584,11 @@ export function registerMessagingRoutes(app: OpenAPIHono<ApiEnv>, container: Con
       method: "post", path: "/v1/lines/{lineId}/chats/{chatId}/history",
       tags: ["mensajes"], summary: "Pedir historial anterior de una conversación",
       description:
-        "Es ASÍNCRONO: WhatsApp responde con eventos, no con los mensajes. La " +
-        "respuesta 202 dice que se ha pedido, no que ya esté; los mensajes " +
-        "aparecen luego por `/messages` y por el webhook `history.synced`.",
+        "Es ASÍNCRONO: contesta el teléfono, si está encendido. La respuesta 202 " +
+        "dice que se ha pedido, no que ya esté; los mensajes aparecen luego en " +
+        "`/messages`, y el webhook `history.synced` dice de qué conversación y " +
+        "cuántos. Se cuentan hacia atrás desde el primero que haya aquí a partir de " +
+        "`before`; sin él, desde el más antiguo.",
       request: {
         params: lineChat,
         ...body(z.object({
@@ -603,8 +605,8 @@ export function registerMessagingRoutes(app: OpenAPIHono<ApiEnv>, container: Con
       await authorize(c.get("principal"), routeOf("history.sync"), { lineId, chat });
       const driver = await driverOf(lineId);
       exigir(driver, "history.sync");
-      await driver.fetchHistory!(
-        lineId as LineId, chat, before ? new Date(before).getTime() : Date.now(), count,
+      await container.runtime.acciones.historial(
+        lineId, chat, before ? new Date(before).getTime() : null, count,
       );
       return c.json({ data: { ok: true } }, 202);
     },

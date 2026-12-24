@@ -259,7 +259,8 @@ export class EngineRuntime {
       credentialKeys: { saved: claves, save: (cambios) => this.#credenciales.guardar(lineId, cambios) },
       // Con él se abre un voto: si la base falla justo entonces, el voto se pierde.
       loadMessage: (ref) => conReintentos(() => this.#mensajes.crudo(lineId, ref)),
-      reconcile: async (fotos) => {
+      reconcile: async (fotos, { requested = false } = {}) => {
+        await this.#rellenar(line, fotos.flatMap((f) => (f.message ? [f.message as DatosDeMensaje] : [])), requested);
         const corregidos = await conReintentos(() => this.#cambios.reconciliar(lineId, fotos));
         // Solo a quien lo tenga abierto: no ha pasado nada ahora, así que no es
         // un aviso que mandar por un webhook ni que dispare una regla.
@@ -835,6 +836,38 @@ export class EngineRuntime {
         ...(guardado.sinLeer !== undefined ? { unreadCount: guardado.sinLeer } : {}),
       },
     };
+  }
+
+  /**
+   * Guarda los mensajes del historial que faltan: lo que pasó mientras la línea
+   * no estaba, o se perdió por el camino.
+   *
+   * Callados: no acaban de pasar, así que ni cuentan como pendientes ni los ven
+   * las reglas ni los webhooks de mensajes. Se avisa una vez por conversación,
+   * para quien la tenga delante.
+   */
+  async #rellenar(line: Linea, mensajes: readonly DatosDeMensaje[], pedidos: boolean): Promise<void> {
+    const lineId = line.id;
+    const faltan = await conReintentos(() => this.#mensajes.queFaltan(lineId, mensajes, pedidos));
+    const sobre = (event: EventEnvelope["event"], data: unknown): EventEnvelope =>
+      ({ id: this.#newId(), event, orgId: line.orgId, lineId, timestamp: this.#now(), data });
+    const porChat = new Map<string, number>();
+    for (const m of faltan) {
+      const propio = m.key.fromMe ?? false;
+      const e = sobre(propio ? "message.sent" : "message.received", m);
+      try {
+        await conReintentos(() => this.#identidades.aprender(lineId, parejasDe(e)));
+        const guardado = await conReintentos(() => this.#mensajes.guardar(e, propio, true));
+        if (!guardado?.nuevo) continue;
+        await this.#aparte(e, "pedir su fichero", () => this.#medios.pedirFichero(e, guardado));
+        porChat.set(guardado.chat.value, (porChat.get(guardado.chat.value) ?? 0) + 1);
+      } catch (error) {
+        // Uno que no se puede guardar no puede dejar fuera a los demás.
+        console.warn("no se pudo rellenar un mensaje del historial", { lineId, id: m.key.id, err: motivoDe(error) });
+      }
+    }
+    for (const [chatId, count] of porChat) await this.#publicar(sobre("history.synced", { chat: chatId, chatId, count }));
+    if (porChat.size > 0) console.log(`historial: ${faltan.length} mensajes que faltaban en ${porChat.size} conversaciones`, { lineId });
   }
 
   /** Lo que acompaña a un mensaje ya guardado. Que falle no puede costar que se sepa de él. */

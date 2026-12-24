@@ -18,7 +18,7 @@ export interface FakeSocketControl {
   emitConnection(update: { connection?: string; qr?: string; lastDisconnect?: { error?: Error } }): void;
   emitRaw(event: string, payload: unknown): void;
   /** Un nodo del protocolo que llega por el websocket (`CB:ib,,offline`...). */
-  emitNodo(evento: string): void;
+  emitNodo(evento: string, nodo?: { attrs: Record<string, string> }): void;
   /** Lo enviado con `sendNode`: las peticiones de bajo nivel, como los lotes pendientes. */
   readonly nodos: { tag: string; attrs: Record<string, string>; content?: unknown }[];
   /** Todo lo enviado, para poder afirmar sobre ello. */
@@ -32,6 +32,8 @@ export interface FakeSocketControl {
   grupo: Partial<GroupMetadata>;
   /** Cuántas veces se han pedido los datos de un grupo: cada una es un viaje a WhatsApp. */
   consultasDeGrupo: number;
+  /** Lo que se le ha pedido al teléfono de su historial: cuántos, desde qué mensaje y su hora. */
+  readonly historial: { count: number; key: WAMessageKey; at: number }[];
   /** El mapa LID → teléfono que guarda la sesión. */
   readonly parejas: Map<string, string>;
   readonly groupUpdates: { jid: string; subject?: string; description?: string }[];
@@ -61,6 +63,7 @@ export function createFakeSocket(
     read: [],
     grupo: {},
     consultasDeGrupo: 0,
+    historial: [],
     parejas: new Map(),
     groupUpdates: [],
     groupLeaves: [],
@@ -75,7 +78,7 @@ export function createFakeSocket(
     socket: null as unknown as WASocket,
     emitConnection: (update) => ev.emit("connection.update", update),
     emitRaw: (event, payload) => ev.emit(event, payload),
-    emitNodo: (evento) => ws.emit(evento, {}),
+    emitNodo: (evento, nodo) => ws.emit(evento, nodo ?? {}),
     nodos: [],
   };
 
@@ -240,7 +243,10 @@ export function createFakeSocket(
     newsletterFollow: async (jid: string) => { control.newsletterSeguidos.push(jid); },
     newsletterUnfollow: async (jid: string) => { control.newsletterDejados.push(jid); },
     rejectCall: async () => {},
-    fetchMessageHistory: async () => "ok",
+    fetchMessageHistory: async (count: number, key: WAMessageKey, at: number) => {
+      control.historial.push({ count, key, at });
+      return "ok";
+    },
   };
 
   (control as { socket: WASocket }).socket = socket as unknown as WASocket;

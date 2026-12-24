@@ -56,15 +56,18 @@ export interface StoredMessageRef {
 }
 
 /**
- * Cómo están de verdad las reacciones, los votos y el estado de un mensaje.
+ * Un mensaje del historial, como está de verdad: qué dice, sus reacciones y sus
+ * votos.
  *
  * No es un aviso de algo que acaba de pasar: es la foto completa que da la red
- * al sincronizar el historial. Sirve para corregir lo que se perdió mientras la
- * línea no estaba.
+ * al sincronizar. Sirve para corregir lo que se perdió mientras la línea no
+ * estaba, y para rellenar lo que falta.
  */
 export interface MessageSnapshot {
   readonly id: string;
   readonly chat: string;
+  /** El mensaje entero, con la forma de `message.received`. Si no lo hay, solo sirve para corregir. */
+  readonly message?: unknown;
   readonly reactions?: readonly {
     readonly reactor: string; readonly reactorAlt?: string; readonly fromMe: boolean;
     readonly emoji: string; readonly at: number;
@@ -91,8 +94,13 @@ export interface ConnectRequest {
    * mandar uno nuestro a un dispositivo que no lo pudo descifrar.
    */
   readonly loadMessage?: (ref: StoredMessageRef) => Promise<unknown | null>;
-  /** Recibe la foto completa de mensajes viejos. Ver `MessageSnapshot`. */
-  readonly reconcile?: (snapshots: readonly MessageSnapshot[]) => Promise<void>;
+  /**
+   * Recibe la foto completa de mensajes viejos. Ver `MessageSnapshot`. Con
+   * `requested`, los ha pedido alguien (`fetchHistory`).
+   */
+  readonly reconcile?: (
+    snapshots: readonly MessageSnapshot[], opts?: { readonly requested?: boolean },
+  ) => Promise<void>;
   /** Configuración propia del driver (proxy, token de Cloud API, servidor SMTP…). */
   readonly config: Readonly<Record<string, unknown>>;
 }
@@ -299,7 +307,10 @@ export interface ChannelDriverOptional {
   followNewsletter?(lineId: LineId, newsletter: Address): Promise<void>;
   unfollowNewsletter?(lineId: LineId, newsletter: Address): Promise<void>;
   rejectCall?(lineId: LineId, callId: string, from: Address): Promise<void>;
-  fetchHistory?(lineId: LineId, chat: Address, before: number, count: number): Promise<void>;
+  /** Pide mensajes anteriores a `before`. `from` es el más antiguo que se tiene desde ahí. */
+  fetchHistory?(
+    lineId: LineId, chat: Address, before: number, count: number, from?: MessageTarget,
+  ): Promise<void>;
 }
 
 export interface DownloadedMedia {

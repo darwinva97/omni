@@ -1,4 +1,4 @@
-import { and, desc, eq, ne } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, isNotNull, ne } from "drizzle-orm";
 import type { ChannelDriver, MessageTarget } from "@omni/channels";
 import { OmniError, type Address, type EventEnvelope, type LineId } from "@omni/shared";
 import { chatTable, messageTable, pollTable, type Database } from "@omni/db";
@@ -145,6 +145,26 @@ export class Acciones {
       await this.#deps.aplicar("chat.updated", lineId, { chat: enChat.value, unreadCount: 0 });
     }
     return targets.length;
+  }
+
+  /**
+   * Pide al teléfono los `cuantos` mensajes anteriores a un momento. Llegan solos.
+   *
+   * WhatsApp los cuenta desde un mensaje concreto: el primero que haya aquí a
+   * partir de entonces, o el más antiguo si no se dice cuándo.
+   */
+  async historial(lineId: string, chat: Address, antesDe: number | null, cuantos: number): Promise<void> {
+    const chats = await this.#deps.identidades.ambas(lineId, chat.value);
+    const [m] = await this.#deps.db
+      .select({ id: messageTable.providerMessageId, timestamp: messageTable.timestamp })
+      .from(messageTable)
+      .where(and(eq(messageTable.lineId, lineId), inArray(messageTable.chatId, chats),
+        isNotNull(messageTable.providerMessageId), gte(messageTable.timestamp, new Date(antesDe ?? 0))))
+      .orderBy(asc(messageTable.timestamp))
+      .limit(1);
+    const desde = m?.id ? await this.destino(lineId, chat, m.id) : null;
+    await (await this.#deps.driverDe(lineId)).fetchHistory!(
+      lineId as LineId, chat, desde ? m!.timestamp.getTime() : antesDe ?? this.#deps.now(), cuantos, desde ?? undefined);
   }
 
   /** Cómo se le nombra un mensaje al driver: de quién es y su nodo original. */

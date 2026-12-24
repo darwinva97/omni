@@ -292,6 +292,7 @@ export function Conversacion({
        * ahora, y con los últimos basta; tras una caída puede faltar cualquier cosa.
        */
       if (evento === AL_DIA) { void alDia(data["primera"] ? 30 : 100); return; }
+      if (evento === "history.synced") { if (data["chatId"] === chat) void alDia(100); return; }
       mientras.current?.push([evento, data]);
       const nuevo = evento === "message.received" || evento === "message.sent" || evento === "call.received";
       const deAqui = data["chatId"] === chat;

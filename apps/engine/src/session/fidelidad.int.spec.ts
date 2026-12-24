@@ -697,6 +697,60 @@ run("mensajes", () => {
     // Se ve en la pantalla abierta, y no como algo que acaba de pasar.
     expect(eventos.map((e) => e.event).sort()).toEqual(["message.reaction", "poll.vote"]);
   });
+
+  it("lo que pasó mientras la línea no estaba entra callado, y una vez", async () => {
+    // Catorce días sin conexión: al volver a enlazar, el teléfono manda el historial.
+    const seg = Math.floor(T0 / 1000);
+    await llegan(ana.mensaje(YO, ana.lid, "A1", { conversation: "antes" }, { segundos: seg }));
+    eventos.length = 0;
+    const pedidos: string[] = [];
+    const encolar = queue.enqueue.bind(queue);
+    queue.enqueue = ((cola: string, carga: { providerMessageId?: string }, o: never) => {
+      if (cola === "inbound-media") pedidos.push(carga.providerMessageId!);
+      return encolar(cola, carga, o);
+    }) as typeof queue.enqueue;
+    const historial = { contacts: [], messages: [
+      // Por el teléfono de Ana: su chat está abierto por el LID.
+      { key: { id: "H3", remoteJid: ana.pn, fromMe: true }, message: { conversation: "voy" }, messageTimestamp: seg + 300, status: 4 },
+      { key: { id: "H2", remoteJid: ana.pn, fromMe: false }, message: { imageMessage: { caption: "mira", mimetype: "image/jpeg" } }, messageTimestamp: seg + 200 },
+      { key: { id: "A1", remoteJid: ana.pn, fromMe: false }, message: { conversation: "antes" }, messageTimestamp: seg },
+      { key: { id: "H0", remoteJid: ana.pn, fromMe: false }, message: { conversation: "de antes de enlazar" }, messageTimestamp: seg - 9000 },
+      { key: { id: "H4", remoteJid: GRUPO, fromMe: false }, participant: luis.lid, message: { conversation: "en el grupo" }, messageTimestamp: seg + 400 },
+    ] };
+    fake.emitRaw("messaging-history.set", historial);
+    await quieto();
+
+    const filas = await h.db.select().from(messageTable).where(eq(messageTable.lineId, LINE)).orderBy(messageTable.timestamp);
+    expect(filas.map((f) => [f.providerMessageId, f.chatId, f.senderAddress, f.state, f.timestamp.getTime() / 1000 - seg])).toEqual([
+      ["A1", ana.lid, ana.lid, "delivered", 0], ["H2", ana.lid, ana.pn, "delivered", 200],
+      ["H3", ana.lid, ana.pn, "read", 300], ["H4", GRUPO, luis.lid, "delivered", 400],
+    ]);
+    expect(pedidos).toEqual(["H2"]);
+    // Ni pendientes nuevos ni avisos de mensaje: solo que hay historial.
+    expect((await chat(ana.lid))!.unreadCount).toBe(1);
+    expect(eventos.map((e) => [e.event, (e.data as { chatId: string; count: number }).chatId, (e.data as { count: number }).count]))
+      .toEqual([["history.synced", ana.lid, 2], ["history.synced", GRUPO, 1]]);
+
+    fake.emitRaw("messaging-history.set", historial);
+    await quieto();
+    expect(eventos).toHaveLength(2);
+  });
+
+  it("lo que se pide de más atrás se pide desde el más antiguo que hay, y entra", async () => {
+    const seg = Math.floor(T0 / 1000);
+    await llegan(luis.mensaje(YO, GRUPO, "B1", { conversation: "el primero de aquí" }, { segundos: seg }),
+      ana.mensaje(YO, GRUPO, "B2", { conversation: "el segundo" }, { segundos: seg + 60 }));
+    await runtime.acciones.historial(LINE, parseAddress(GRUPO), null, 50);
+    expect(fake.historial).toEqual([{ count: 50, at: T0, key: expect.objectContaining({ id: "B1", remoteJid: GRUPO, fromMe: false, participant: luis.lid }) }]);
+    await runtime.acciones.historial(LINE, parseAddress(GRUPO), T0 + 1000, 20);
+    expect(fake.historial[1]).toMatchObject({ count: 20, at: T0 + 60_000, key: { id: "B2" } });
+
+    fake.emitRaw("messaging-history.set", { syncType: 6, messages: [
+      { key: { id: "B0", remoteJid: GRUPO, fromMe: false }, participant: eva.lid, message: { conversation: "de hace un mes" }, messageTimestamp: seg - 30 * 86400 },
+    ] });
+    await quieto();
+    expect(await mensaje("B0")).toMatchObject({ body: "de hace un mes", timestamp: new Date(T0 - 30 * 86400_000) });
+  });
 });
 
 run("credenciales", () => {

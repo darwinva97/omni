@@ -21,6 +21,7 @@ export { AL_DIA, type Oyente } from "./canal";
  * `conversation.*`: quién lleva cada chat y si está resuelto.
  * `note.*`: la nota interna que deja un compañero en el chat abierto.
  * `call.*`: una llamada que suena, y en qué queda, para el hilo y el aviso.
+ * `history.synced`: han entrado mensajes viejos que faltaban.
  *
  * Los de mensaje van uno a uno para dejar fuera `message.upsert`, que repite lo
  * que ya dicen `received` y `sent`.
@@ -28,7 +29,7 @@ export { AL_DIA, type Oyente } from "./canal";
 const DE_UNA_LINEA = [
   "message.received", "message.sent", "message.updated", "message.deleted",
   "message.receipt", "message.reaction", "message.failed",
-  "poll.*", "chat.*", "session.*", "presence.*", "conversation.*", "note.*", "call.*",
+  "poll.*", "chat.*", "session.*", "presence.*", "conversation.*", "note.*", "call.*", "history.synced",
 ] as const;
 
 let compartido: Canal | null = null;

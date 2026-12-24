@@ -84,8 +84,10 @@ export class Mensajes {
    * WhatsApp vuelve a entregar lo pendiente al reconectar, a veces con otra
    * hora, y la clave de la tabla lleva la hora: se guardaba dos veces y
    * sumaba dos pendientes. Se busca por su identificador antes de meterlo.
+   *
+   * `viejo` es que viene del historial: los pendientes se quedan como están.
    */
-  async guardar(e: EventEnvelope, propio: boolean): Promise<MensajeGuardado | null> {
+  async guardar(e: EventEnvelope, propio: boolean, viejo = false): Promise<MensajeGuardado | null> {
     const d = e.data as DatosDeMensaje;
     const kind = d.kind ?? "text";
     if (NO_ES_MENSAJE.has(kind)) return null;
@@ -108,7 +110,7 @@ export class Mensajes {
     const id = `m-${e.lineId}-${d.key.id}`;
     const cuando = new Date(d.timestamp && d.timestamp > 0 ? d.timestamp : e.timestamp).toISOString();
     // Un aviso —«fijó un mensaje»— se enseña y no se cuenta como pendiente.
-    const suma = propio || kind === "notice" ? 0 : 1;
+    const suma = propio || viejo || kind === "notice" ? 0 : 1;
 
     /*
      * El mensaje y su conversación, en una sola sentencia: o están los dos o
@@ -142,7 +144,7 @@ export class Mensajes {
           -- reconexión llega tarde y con su hora de verdad.
           last_message_at = GREATEST(${chatTable.lastMessageAt}, excluded.last_message_at),
           -- Escribir desde el teléfono es haber leído esa conversación.
-          unread_count = CASE WHEN ${propio}::boolean THEN 0
+          unread_count = CASE WHEN ${propio && !viejo}::boolean THEN 0
                               ELSE ${chatTable.unreadCount} + ${suma}::integer END
         RETURNING unread_count
       )
@@ -203,6 +205,32 @@ export class Mensajes {
       allowMultiple: encuesta.multiple, anonymous: encuesta.anonima, closesAt: encuesta.cierra,
       createdBy: m.autor, at: m.cuando,
     }).onConflictDoNothing();
+  }
+
+  /**
+   * De unos mensajes del historial, los que no están, por orden.
+   *
+   * Desde que la línea está aquí, salvo que se hayan pedido: enlazar un número
+   * no es traerse años de conversaciones. Se miran por su identificador en toda
+   * la línea y no en su chat, que en el historial puede venir por la otra
+   * dirección de esa persona.
+   */
+  async queFaltan(lineId: string, mensajes: readonly DatosDeMensaje[], pedidos: boolean): Promise<DatosDeMensaje[]> {
+    let desde = 0;
+    if (!pedidos) {
+      const [primero] = await this.#db.select({ t: messageTable.timestamp }).from(messageTable)
+        .where(eq(messageTable.lineId, lineId)).orderBy(messageTable.timestamp).limit(1);
+      if (!primero) return [];
+      desde = primero.t.getTime();
+    }
+    const porId = new Map(mensajes.filter((m) => (m.timestamp ?? 0) > 0 && m.timestamp! >= desde).map((m) => [m.key.id, m]));
+    const ids = [...porId.keys()];
+    for (let i = 0; i < ids.length; i += 500) {
+      const estan = await this.#db.select({ id: messageTable.providerMessageId }).from(messageTable)
+        .where(and(eq(messageTable.lineId, lineId), inArray(messageTable.providerMessageId, ids.slice(i, i + 500))));
+      for (const { id } of estan) porId.delete(id!);
+    }
+    return [...porId.values()].sort((a, b) => a.timestamp! - b.timestamp!);
   }
 
   /** El mensaje al que apunta una clave, en su conversación. */

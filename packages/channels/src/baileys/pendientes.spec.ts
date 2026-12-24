@@ -21,15 +21,12 @@ describe("puesta al día de lo pendiente", () => {
   it("sigue pidiendo lotes hasta que WhatsApp dice que no queda nada", async () => {
     vi.useFakeTimers();
     const fake = createFakeSocket();
-    const p = seguirPidiendoPendientes(fake.socket as never, { intervaloMs: 1000 });
-
-    expect(p.recuperando()).toBe(true);
+    seguirPidiendoPendientes(fake.socket as never, { intervaloMs: 1000 });
     fake.emitNodo("CB:ib,,offline_preview");
     await vi.advanceTimersByTimeAsync(3500);
     expect(lotes(fake.nodos)).toBe(3);
 
     fake.emitNodo("CB:ib,,offline");
-    expect(p.recuperando()).toBe(false);
     await vi.advanceTimersByTimeAsync(5000);
     expect(lotes(fake.nodos)).toBe(3);
   });
@@ -42,14 +39,19 @@ describe("puesta al día de lo pendiente", () => {
     expect(lotes(fake.nodos)).toBe(0);
   });
 
-  it("deja de insistir pasado el máximo", async () => {
+  it("deja de insistir si no llega nada, y sigue mientras llegue", async () => {
+    // Con un tope fijo, tras semanas sin conexión se dejaba de pedir a medias.
     vi.useFakeTimers();
     const fake = createFakeSocket();
-    const p = seguirPidiendoPendientes(fake.socket as never, { intervaloMs: 1000, maximoMs: 2500 });
+    seguirPidiendoPendientes(fake.socket as never, { intervaloMs: 1000, maximoMs: 2500 });
     fake.emitNodo("CB:ib,,offline_preview");
+    for (let i = 0; i < 6; i++) {
+      await vi.advanceTimersByTimeAsync(1000);
+      fake.emitNodo("CB:message", { attrs: { id: `P${i}`, offline: "0" } });
+    }
+    expect(lotes(fake.nodos)).toBe(6);
     await vi.advanceTimersByTimeAsync(10_000);
-    expect(lotes(fake.nodos)).toBe(2);
-    expect(p.recuperando()).toBe(false);
+    expect(lotes(fake.nodos)).toBe(8);
   });
 
   it("parar corta las peticiones", async () => {
@@ -60,7 +62,6 @@ describe("puesta al día de lo pendiente", () => {
     p.parar();
     await vi.advanceTimersByTimeAsync(5000);
     expect(lotes(fake.nodos)).toBe(0);
-    expect(p.recuperando()).toBe(false);
   });
 });
 
@@ -93,23 +94,53 @@ describe("lo pendiente que llega como append", () => {
     eventos.filter((e) => e.event === "message.received")
       .map((e) => (e.data as { key: { id: string } }).key.id);
 
-  it("se guarda mientras el socket se pone al día", async () => {
-    const { fake, eventos } = await conectado();
-    fake.emitRaw("messages.upsert", { type: "append", messages: [ajeno("A1")] });
-    await new Promise((r) => setTimeout(r, 20));
-    expect(recibidos(eventos)).toEqual(["A1"]);
-  });
+  /** WhatsApp lo entrega marcado; Baileys lo cuenta después, cuando lo descifra. */
+  const entrega = (fake: ReturnType<typeof createFakeSocket>, id: string): void => {
+    fake.emitNodo("CB:message", { attrs: { id, offline: "0" } });
+  };
 
-  it("después de ponerse al día, un append ajeno sigue siendo relleno y se ignora", async () => {
+  it("se guarda, aunque se descifre después de que WhatsApp diga que ya está todo", async () => {
+    /*
+     * El 24 de diciembre, tras catorce días sin conexión: WhatsApp entregó
+     * veinte mil cosas en medio minuto, dijo que no quedaba nada, y Baileys
+     * tardó una hora en descifrarlas. Todo lo recibido de esa hora se tiraba.
+     */
     const { fake, eventos } = await conectado();
+    entrega(fake, "A1");
+    entrega(fake, "A2");
+    fake.emitRaw("messages.upsert", { type: "append", messages: [ajeno("A1")] });
     fake.emitNodo("CB:ib,,offline");
     fake.emitRaw("messages.upsert", { type: "append", messages: [ajeno("A2")] });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(recibidos(eventos)).toEqual(["A1", "A2"]);
+  });
+
+  it("un append ajeno que WhatsApp no tenía pendiente es relleno y se ignora", async () => {
+    const { fake, eventos } = await conectado();
+    fake.emitNodo("CB:message", { attrs: { id: "A3" } });
+    fake.emitRaw("messages.upsert", { type: "append", messages: [ajeno("A3"), ajeno("A4")] });
     await new Promise((r) => setTimeout(r, 20));
     expect(recibidos(eventos)).toEqual([]);
   });
 
+  it("el que no se pudo descifrar conserva su hora cuando lo repiten", async () => {
+    // La copia llega con la hora de cuando se repite: lo de hace diez días salía como de ahora.
+    const { fake, eventos } = await conectado();
+    entrega(fake, "C1");
+    fake.emitRaw("messages.upsert", { type: "append", messages: [
+      { ...ajeno("C1"), message: undefined, messageStubType: 2, messageStubParameters: ["Bad MAC"] },
+    ] });
+    fake.emitRaw("messages.upsert", { type: "notify", messages: [
+      { ...ajeno("C1"), messageTimestamp: 1_766_600_000 }, { ...ajeno("C2"), messageTimestamp: 1_766_600_001 },
+    ] });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(eventos.filter((e) => e.event === "message.received").map((e) => (e.data as { timestamp: number }).timestamp))
+      .toEqual([1_765_000_000_000, 1_766_600_001_000]);
+  });
+
   it("ni los avisos de grupo ni los canales cuentan como pendientes", async () => {
     const { fake, eventos } = await conectado();
+    entrega(fake, "N1");
     fake.emitRaw("messages.upsert", {
       type: "append",
       messages: [

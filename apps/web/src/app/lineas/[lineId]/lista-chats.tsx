@@ -397,8 +397,17 @@ export function ListaChats({ linea, iniciales }: { linea: Linea; iniciales: Chat
     ));
   }, [linea.id]);
 
+  // El historial entra por conversaciones, cientos seguidas: se pide una vez, al acabar.
+  const rellenando = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => { if (rellenando.current) clearTimeout(rellenando.current); }, []);
+
   useEffect(() => suscribir(async (evento, data) => {
     if (evento === AL_DIA) { void alDia(data["primera"] ? 20 : 200); return; }
+    if (evento === "history.synced") {
+      if (rellenando.current) clearTimeout(rellenando.current);
+      rellenando.current = setTimeout(() => { void alDia(200); }, 1500);
+      return;
+    }
     mientras.current?.push([evento, data]);
     const direccion = chatDelEvento(data);
     if (!direccion) return;

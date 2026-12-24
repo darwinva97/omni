@@ -17,10 +17,16 @@
  *
  * Aquí se sigue pidiendo lote tras lote hasta que llega `<ib><offline/>`.
  *
- * Además dice si el socket está todavía poniéndose al día. Lo que llega en
- * esa fase viene marcado `offline` y Baileys lo entrega como `append`, no
- * como `notify`: hay que saberlo para no confundirlo con relleno de historial.
+ * Además apunta QUÉ mensajes eran pendientes. Vienen marcados `offline` y
+ * Baileys los entrega como `append`, no como `notify`: hay que saberlo para no
+ * confundirlos con relleno de historial. Se mira la marca de cada uno y no si
+ * la puesta al día sigue: `<ib><offline/>` dice que ya está todo ENTREGADO, y
+ * Baileys tarda en descifrarlo. Con veinte mil cosas de catorce días sin
+ * conexión tardaba más de una hora, y lo recibido que se descifraba después del
+ * aviso se tiraba.
  */
+
+import { MapaAcotado } from "@omni/shared";
 
 /** Lo poco del socket de Baileys que hace falta. */
 export interface SocketConPendientes {
@@ -32,8 +38,8 @@ export interface SocketConPendientes {
 }
 
 export interface Pendientes {
-  /** Si el socket sigue recibiendo lo que se guardó mientras no estaba. */
-  recuperando(): boolean;
+  /** Si ese mensaje lo guardó WhatsApp mientras no estábamos. */
+  loEra(id: string | null | undefined): boolean;
   /** Deja de pedir. Para cuando el socket se cierra o se reemplaza. */
   parar(): void;
 }
@@ -41,10 +47,7 @@ export interface Pendientes {
 export interface OpcionesPendientes {
   /** Cada cuánto se pide otro lote mientras no llega el final. */
   readonly intervaloMs?: number;
-  /**
-   * Hasta cuándo se insiste. Pasado esto se da la puesta al día por
-   * terminada: lo que llegue después no se trata como pendiente.
-   */
+  /** Cuánto se insiste sin que llegue nada nuevo antes de dejar de pedir. */
   readonly maximoMs?: number;
   readonly tamanoLote?: number;
   readonly avisar?: (detalle: Record<string, unknown>, msg: string) => void;
@@ -57,8 +60,11 @@ export function seguirPidiendoPendientes(
   const intervaloMs = opts.intervaloMs ?? 5_000;
   const maximoMs = opts.maximoMs ?? 15 * 60_000;
   const lote = String(opts.tamanoLote ?? 100);
-  const inicio = Date.now();
+  /** De más: tras un mes sin conexión son decenas de miles. */
+  const entregados = new MapaAcotado<string, true>(200_000);
 
+  /** Lo último que llegó de lo pendiente. Mientras llegue, se sigue pidiendo. */
+  let ultimo = Date.now();
   let terminado = false;
   let temporizador: ReturnType<typeof setInterval> | null = null;
   let pedidos = 0;
@@ -73,7 +79,7 @@ export function seguirPidiendoPendientes(
 
   const pedir = () => {
     if (terminado) return;
-    if (Date.now() - inicio > maximoMs) {
+    if (Date.now() - ultimo > maximoMs) {
       opts.avisar?.({ pedidos }, "la puesta al día no terminó a tiempo; se deja de pedir");
       parar();
       return;
@@ -91,6 +97,13 @@ export function seguirPidiendoPendientes(
     temporizador.unref?.();
   }
 
+  function alEntregar(nodo: unknown) {
+    const { id, offline } = (nodo as { attrs?: { id?: string; offline?: string } } | undefined)?.attrs ?? {};
+    if (!id || offline === undefined) return;
+    ultimo = Date.now();
+    entregados.set(id, true);
+  }
+
   function alTerminar() {
     if (pedidos > 0) opts.avisar?.({ pedidos }, "puesta al día completa tras pedir más lotes");
     parar();
@@ -98,9 +111,8 @@ export function seguirPidiendoPendientes(
 
   socket.ws.on("CB:ib,,offline_preview", alAvisar);
   socket.ws.on("CB:ib,,offline", alTerminar);
+  // Este no se deja de oír al terminar: vive lo que el socket.
+  socket.ws.on("CB:message", alEntregar);
 
-  return {
-    recuperando: () => !terminado && Date.now() - inicio <= maximoMs,
-    parar,
-  };
+  return { loEra: (id) => Boolean(id) && entregados.has(id!), parar };
 }

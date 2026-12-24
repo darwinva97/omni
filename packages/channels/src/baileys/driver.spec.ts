@@ -1157,20 +1157,34 @@ describe("lo que no ha cambiado no se cuenta", () => {
 });
 
 describe("el historial corrige lo que se perdió", () => {
-  it("las reacciones y los votos de mensajes viejos se entregan como están ahora", async () => {
+  it("los mensajes viejos se entregan aparte, con sus reacciones y sus votos como están ahora", async () => {
     const recibidas: MessageSnapshot[] = [];
+    const pedidas: unknown[] = [];
     const { fake, eventos } = await conectado(YO, {
-      reconcile: async (fotos) => { recibidas.push(...fotos); },
+      reconcile: async (fotos, opts) => { recibidas.push(...fotos); pedidas.push(opts?.requested); },
     });
     fake.emitRaw("messaging-history.set", { chats: [], contacts: [], messages: [
       { key: { id: "V1", remoteJid: GRUPO, participant: ANA.lid }, message: { conversation: "viejo" }, messageTimestamp: 1,
         reactions: [{ key: { participant: LUIS.lid }, text: "👍", senderTimestampMs: 5 }] },
-      { key: { id: "V2", remoteJid: GRUPO, participant: ANA.lid }, message: { conversation: "sin nada" }, messageTimestamp: 1 },
+      // En el historial, quién escribió en un grupo viene fuera de la clave.
+      { key: { id: "V2", remoteJid: GRUPO }, participant: ANA.lid, message: { conversation: "sin nada" }, messageTimestamp: 2 },
+      // Ni estados, ni canales, ni avisos, ni sobres vacíos.
+      { key: { id: "E1", remoteJid: "status@broadcast", participant: ANA.lid }, message: { conversation: "estado" }, messageTimestamp: 3 },
+      { key: { id: "N1", remoteJid: "120363000000000000@newsletter" }, message: { conversation: "canal" }, messageTimestamp: 3 },
+      { key: { id: "G1", remoteJid: GRUPO }, messageStubType: 27, messageTimestamp: 3 },
+      { key: { id: "R1", remoteJid: GRUPO, participant: ANA.lid }, messageTimestamp: 3,
+        message: { reactionMessage: { key: { id: "V1", remoteJid: GRUPO }, text: "👍" } } },
+    ] });
+    fake.emitRaw("messaging-history.set", { syncType: 6, messages: [
+      { key: { id: "V0", remoteJid: ANA.pn }, message: { conversation: "pedido" }, messageTimestamp: 1 },
     ] });
     await reposo(eventos);
-    expect(recibidas).toEqual([{
-      id: "V1", chat: GRUPO, reactions: [{ reactor: LUIS.lid, fromMe: false, emoji: "👍", at: 5 }],
-    }]);
+    expect(recibidas).toMatchObject([
+      { id: "V1", chat: GRUPO, reactions: [{ reactor: LUIS.lid, fromMe: false, emoji: "👍", at: 5 }], message: { text: "viejo" } },
+      { id: "V2", chat: GRUPO, message: { text: "sin nada", timestamp: 2000, key: { participant: ANA.lid } } },
+      { id: "V0", message: { text: "pedido" } },
+    ]);
+    expect(pedidas).toEqual([false, true]);
     // Y los mensajes del volcado siguen sin ingerirse como si fueran nuevos.
     expect(eventos.some((e) => e.event.startsWith("message."))).toBe(false);
   });
