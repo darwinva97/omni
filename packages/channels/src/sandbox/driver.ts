@@ -8,7 +8,7 @@ import {
   type ChannelDriver, type ConnectRequest, type ConnectResult,
   type Collection, type CommunityMetadata, type ContactProfile, type DownloadedMedia,
   type ForwardSource,
-  type GroupMetadata, type GroupPatch, type LineStatus, type NetworkLabel,
+  type GroupMetadata, type GroupPatch, type LineStatus, type MessageTarget, type NetworkLabel,
   type NewsletterMetadata, type OrderDetails, type Product, type ProductInput, type OutboundCommand, type SendReceipt,
 } from "../port.js";
 
@@ -87,7 +87,7 @@ export const SANDBOX_DESCRIPTOR: ChannelDescriptor = {
     "send.sticker", "send.location", "send.contact", "send.poll",
     "send.reaction", "send.buttons", "send.list", "send.template",
     "send.reply", "send.mentions", "send.viewOnce", "send.forward",
-    "message.edit", "message.delete", "message.receipts",
+    "message.edit", "message.delete", "message.receipts", "poll.vote",
     "chat.read", "chat.presence", "chat.typing", "presence.watch", "chat.archive", "chat.mute", "chat.ephemeral",
     "chat.clear", "chat.delete", "send.forward", "contact.profile", "contact.block",
     "community.read", "community.manage", "catalog.read", "catalog.manage",
@@ -233,7 +233,11 @@ export class SandboxDriver extends EventEmitterBase implements ChannelDriver {
     lineId: LineId,
     from: string,
     text: string,
-    opts: { kind?: MessageKind; chat?: string; pushName?: string } = {},
+    opts: {
+      kind?: MessageKind; chat?: string; pushName?: string;
+      /** Manda una encuesta en vez de un texto; `text` es la pregunta. */
+      poll?: { options: readonly string[]; allowMultipleAnswers?: boolean };
+    } = {},
   ): Promise<SandboxMessage> {
     const line = this.#require(lineId);
     this.#requireConnected(line, lineId);
@@ -245,7 +249,7 @@ export class SandboxDriver extends EventEmitterBase implements ChannelDriver {
       chat: chat.value,
       from: sender.value,
       fromMe: false,
-      kind: opts.kind ?? "text",
+      kind: opts.poll ? "poll" : opts.kind ?? "text",
       text,
       timestamp: this.#now(),
       state: "delivered",
@@ -259,9 +263,9 @@ export class SandboxDriver extends EventEmitterBase implements ChannelDriver {
       kind: msg.kind,
       text,
       timestamp: msg.timestamp,
+      ...(opts.poll ? { raw: nodoDeEncuesta({ question: text, ...opts.poll }) } : {}),
     };
     await this.emit("message.received", line.orgId, lineId, payload);
-    await this.emit("message.upsert", line.orgId, lineId, payload);
     return msg;
   }
 
@@ -306,7 +310,7 @@ export class SandboxDriver extends EventEmitterBase implements ChannelDriver {
       from: this.#selfOf(line),
       fromMe: true,
       kind: cmd.kind,
-      text: cmd.input.text ?? cmd.input.caption ?? null,
+      text: cmd.input.text ?? cmd.input.caption ?? cmd.input.poll?.question ?? null,
       timestamp: this.#now(),
       state: "sent",
     };
@@ -325,9 +329,10 @@ export class SandboxDriver extends EventEmitterBase implements ChannelDriver {
        * automatizaciones, por ejemplo— llegaría tarde.
        */
       clientMessageId: cmd.clientMessageId,
+      // Una encuesta sin su nodo no se podría votar: las opciones van ahí.
+      ...(cmd.input.poll ? { raw: nodoDeEncuesta(cmd.input.poll) } : {}),
     };
     await this.emit("message.sent", line.orgId, cmd.lineId, payload);
-    await this.emit("message.upsert", line.orgId, cmd.lineId, payload);
 
     if (this.#autoAck) await this.#progressAcks(cmd.lineId, line, msg);
     return { providerMessageId: msg.id, state: msg.state, timestamp: msg.timestamp };
@@ -377,16 +382,56 @@ export class SandboxDriver extends EventEmitterBase implements ChannelDriver {
     });
   }
 
-  async react(lineId: LineId, chat: Address, providerMessageId: string, emoji: string): Promise<void> {
+  /** Como en WhatsApp, la reacción propia vuelve como eco, a nombre de la línea. */
+  async react(lineId: LineId, chat: Address, target: MessageTarget, emoji: string): Promise<void> {
     const line = this.#require(lineId);
     await this.emit("message.reaction", line.orgId, lineId, {
-      key: { id: providerMessageId, remoteJid: chat.value }, emoji,
+      key: { id: target.id, remoteJid: chat.value, fromMe: target.fromMe },
+      emoji, reactor: this.#selfOf(line), fromMe: true, at: this.#now(),
     });
   }
 
-  async markRead(lineId: LineId, chat: Address, ids: readonly string[]): Promise<void> {
+  /** El voto propio, también: vuelve con la dirección de la línea. */
+  async votePoll(lineId: LineId, chat: Address, poll: MessageTarget, selected: readonly string[]): Promise<void> {
     const line = this.#require(lineId);
-    await this.emit("chat.read", line.orgId, lineId, { chat: chat.value, messageIds: [...ids] });
+    await this.#voto(lineId, line, this.#selfOf(line), true, chat.value, poll.id, selected);
+  }
+
+  /** Fabrica el voto de OTRO en una encuesta. `selected` es el voto entero; vacío lo retira. */
+  async voteFrom(
+    lineId: LineId, from: string, chat: string, pollId: string, selected: readonly string[],
+  ): Promise<void> {
+    const line = this.#require(lineId);
+    this.#requireConnected(line, lineId);
+    await this.#voto(lineId, line, parseAddress(from).value, false, parseAddress(chat).value, pollId, selected);
+  }
+
+  async #voto(
+    lineId: LineId, line: LineState, voter: string, fromMe: boolean, chat: string, id: string, selected: readonly string[],
+  ): Promise<void> {
+    await this.emit("poll.vote", line.orgId, lineId, {
+      key: { id, remoteJid: chat }, poll: { id }, voter, fromMe, selected: [...selected], at: this.#now(),
+    });
+  }
+
+  /** Fabrica la reacción de OTRO a un mensaje. Vacía, la retira. */
+  async reactionFrom(
+    lineId: LineId, from: string, chat: string, messageId: string, emoji: string,
+  ): Promise<void> {
+    const line = this.#require(lineId);
+    this.#requireConnected(line, lineId);
+    const msg = line.thread.find((m) => m.id === messageId);
+    await this.emit("message.reaction", line.orgId, lineId, {
+      key: { id: messageId, remoteJid: parseAddress(chat).value, fromMe: msg?.fromMe ?? false },
+      emoji, reactor: parseAddress(from).value, fromMe: false, at: this.#now(),
+    });
+  }
+
+  async markRead(lineId: LineId, chat: Address, targets: readonly MessageTarget[]): Promise<void> {
+    const line = this.#require(lineId);
+    await this.emit("chat.read", line.orgId, lineId, {
+      chat: chat.value, messageIds: targets.map((t) => t.id),
+    });
   }
 
   /*
@@ -928,4 +973,12 @@ export class SandboxDriver extends EventEmitterBase implements ChannelDriver {
       throw new OmniError("line_not_connected", `la línea "${lineId}" no está conectada (${line.status.state})`);
     }
   }
+}
+
+/** El nodo de una encuesta, con la forma en que lo da WhatsApp: de ahí se leen sus opciones. */
+function nodoDeEncuesta(p: { question: string; options: readonly string[]; allowMultipleAnswers?: boolean }): unknown {
+  return { message: { pollCreationMessageV3: {
+    name: p.question, options: p.options.map((optionName) => ({ optionName })),
+    selectableOptionsCount: p.allowMultipleAnswers ? 0 : 1,
+  } } };
 }

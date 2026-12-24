@@ -60,7 +60,7 @@ por línea reducen el riesgo. No lo eliminan.
 | Fases 5-7: plugins, buses, multicanal, CRM | ⏳ |
 | Multicanal (Telegram, correo, Meta, SMS, web) y CRM | ⏳ |
 
-155 pruebas: unitarias, de contrato y de integración contra Postgres real.
+Más de mil pruebas: unitarias, de contrato y de integración contra Postgres real.
 
 ## El sandbox
 
@@ -78,6 +78,9 @@ curl -X POST $API/v1/sandbox/lines/$L/inbound  -H "Authorization: Bearer $KEY" \
 Ese último comando hace que **tu manejador de webhooks reciba una entrega
 firmada de verdad**. Es lo que permite correr una prueba de integración de
 WhatsApp en CI, en cada push, sin teléfono y sin riesgo de baneo.
+
+También se puede fabricar que otra persona reacciona (`/reaction`) o vota en una
+encuesta (`/vote`), y mandar la encuesta con `inbound` y `poll`.
 
 ## La CLI
 
@@ -156,6 +159,44 @@ receptor completo.
 Lista de eventos vacía significa **todos**. Cada intento de entrega queda en
 `GET /v1/dispatches` con su código de respuesta, su error y su duración.
 
+### Lo que cambia un mensaje
+
+Una reacción, un voto, una edición o una retirada no son mensajes nuevos: hablan
+de uno que ya existe, el de `key.id`. Traen **cómo queda**, no lo que se suma:
+basta con sustituir lo que tengas.
+
+| Evento | Quién y qué | Cómo queda |
+|---|---|---|
+| `message.reaction` | `reactor`, `reactorName`, `emoji` (vacío = la quitó) | `reacciones`: `[{ emoji, cuantas, mia, de }]` |
+| `poll.vote` | `voter`, `voterName`, `selected` (vacío = lo retiró) | `poll`: pregunta, `totalVotes` y `options` con sus `voters` |
+| `message.updated` | — | `text` y `editedAt`; o `media`, cuando termina de bajar |
+| `message.deleted` | — | `deletedAt` |
+| `message.receipt` | en grupos, `receipts`: quién ha acusado | `state` del mensaje entero |
+| `chat.read` | — | `unreadCount` |
+
+`chatId` es la conversación donde está guardado y `fromMe` si lo hizo esta línea.
+WhatsApp repite y desordena los avisos: lo que no cambia nada no se manda.
+
+En un grupo, `state` es `delivered` o `read` cuando lo tienen o lo han leído
+**todos**, como el doble check de WhatsApp.
+
+## Tiempo real
+
+`POST /v1/realtime/ticket` da la URL de un WebSocket que sirve una vez. Dentro:
+
+```json
+{ "type": "subscribe", "filters": [
+  { "events": ["message.*", "poll.*"], "lines": ["linea-1"] },
+  { "events": ["session.*"] }
+] }
+```
+
+Llega lo que pase alguno de los filtros. Tras `ready` ya se está escuchando: es el
+momento de pedir por HTTP lo que se hubiera perdido. Si más tarde se piden otros
+filtros, `subscribed` los repite cuando ya valen. Los eventos son los de los
+webhooks, sin `raw`. Con `{ "type": "ping" }` contesta `pong`, y a quien no da
+señales de vida o no da abasto se le cierra (4008) para que vuelva a entrar.
+
 ## Capacidades
 
 ```bash
@@ -212,3 +253,9 @@ líneas entre nodos, nunca replicando la misma línea.
 Una sola variable decide la infraestructura: con `REDIS_URL` se usan colas y bus
 distribuidos; sin ella, todo sobre Postgres. Ambos drivers pasan la misma
 batería de contrato, así que el perfil barato no es un perfil peor.
+
+Los eventos en vivo van dentro del proceso de la API, que es quien los produce y
+quien tiene los sockets. Si otro proceso tiene que verlos, `EVENT_BUS=postgres`:
+cuesta una escritura al disco por evento.
+
+Las decisiones y sus porqués, en [`docs/decisions`](./docs/decisions).

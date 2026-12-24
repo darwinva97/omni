@@ -131,6 +131,43 @@ describe("ingesta", () => {
     expect(eventos.some((e) => e.event === "message.received")).toBe(false);
   });
 
+  it("las reacciones de los demás llegan, con quién reaccionó y a qué", async () => {
+    // Por aquí se podía reaccionar, y lo que reaccionaban los otros no se veía.
+    const { fake, eventos } = await conectado();
+    fake.emitir("message_reaction", {
+      id: { fromMe: false }, msgId: { _serialized: "true_120@g.us_M1", fromMe: true, remote: "120@g.us" },
+      reaction: "👍", senderId: "51988777666@c.us", timestamp: 1_800_000_000,
+    });
+    fake.emitir("message_reaction", {
+      id: { fromMe: true }, msgId: { _serialized: "M2", fromMe: false, remote: { _serialized: "51988777666@c.us" } },
+      reaction: "", senderId: "51999888777@c.us", timestamp: 1_800_000_001,
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(eventos.filter((e) => e.event === "message.reaction").map((e) => e.data)).toEqual([
+      {
+        key: { id: "true_120@g.us_M1", remoteJid: "120@g.us", fromMe: true }, emoji: "👍",
+        reactor: "51988777666@s.whatsapp.net", fromMe: false, at: 1_800_000_000_000,
+      },
+      {
+        key: { id: "M2", remoteJid: "51988777666@s.whatsapp.net", fromMe: false }, emoji: "",
+        reactor: "51999888777@s.whatsapp.net", fromMe: true, at: 1_800_000_001_000,
+      },
+    ]);
+  });
+
+  it("y los votos, ya con el nombre de las opciones", async () => {
+    const { fake, eventos } = await conectado();
+    fake.emitir("vote_update", {
+      voter: "51988777666@c.us", parentMsgKey: { _serialized: "ENC1", fromMe: true, remote: "120@g.us" },
+      selectedOptions: [{ id: 0, name: "Martes" }], interractedAtTs: 1_800_000_000_123,
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(eventos.find((e) => e.event === "poll.vote")?.data).toEqual({
+      key: { id: "ENC1", remoteJid: "120@g.us", fromMe: true }, poll: { id: "ENC1" },
+      voter: "51988777666@s.whatsapp.net", fromMe: false, selected: ["Martes"], at: 1_800_000_000_123,
+    });
+  });
+
   it("los acuses usan la escala de la interfaz web", async () => {
     const { fake, eventos } = await conectado();
     fake.emitir("message_ack", { id: { _serialized: "m1" }, from: "x@c.us" }, 3);

@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 import type { Encuesta as Datos } from "@/lib/api";
+import { quienes } from "@/lib/hilo";
 
 /**
  * Una encuesta, con sus votos.
@@ -18,14 +19,22 @@ import type { Encuesta as Datos } from "@/lib/api";
  * Con `onVotar`, cada opción es un botón y se vota como en WhatsApp: en una de
  * una respuesta, pulsar elige esa y pulsar la propia la retira; en una de
  * varias, cada pulsación marca o desmarca. Lo que se manda es el voto entero.
+ *
+ * «Ver votos» dice quién ha votado qué, que en un grupo es a menudo lo que se
+ * quiere saber: los votos de WhatsApp no son secretos, salvo que quien creó la
+ * encuesta lo pidiera. Con el plazo vencido se ve y no se vota.
  */
 export function Encuesta({ datos, onVotar }: {
   datos: Datos;
   /** Devuelve el motivo si no se pudo, para enseñarlo bajo la encuesta. */
   onVotar?: (opciones: string[]) => Promise<string | null>;
 }) {
-  const { question, options, totalVotes, allowMultiple } = datos;
+  const { question, options, totalVotes, allowMultiple, anonymous, closesAt } = datos;
   const [fallo, setFallo] = useState<string | null>(null);
+  const [verVotos, setVerVotos] = useState(false);
+  const [alPintar] = useState(() => Date.now());
+  const cerrada = closesAt ? Date.parse(closesAt) <= alPintar : false;
+  const seVota = onVotar !== undefined && !cerrada;
 
   const pulsar = async (nombre: string): Promise<void> => {
     if (!onVotar) return;
@@ -51,6 +60,8 @@ export function Encuesta({ datos, onVotar }: {
         {allowMultiple ? "Varias respuestas" : "Una respuesta"}
         {" · "}
         {totalVotes === 1 ? "1 voto" : `${totalVotes} votos`}
+        {anonymous && " · Anónima"}
+        {cerrada && " · Cerrada"}
       </p>
 
       <ul className="space-y-1">
@@ -63,7 +74,7 @@ export function Encuesta({ datos, onVotar }: {
               El botón cubre la fila entera por encima de la barra: la diana es
               la opción, no la bolita, y en una lista de cinco se acierta sin mirar.
             */}
-            {onVotar && (
+            {seVota && (
               <button
                 type="button"
                 aria-pressed={o.mine}
@@ -99,9 +110,25 @@ export function Encuesta({ datos, onVotar }: {
                 {o.votes}
               </span>
             </span>
+            {verVotos && o.votes > 0 && (
+              <span className="relative block px-2 pb-1.5 pl-7.5 text-[11px] wrap-anywhere text-(--color-tenue)">
+                {quienes(o.mine, o.voters, o.votes, 50)}
+              </span>
+            )}
           </li>
         ))}
       </ul>
+
+      {totalVotes > 0 && !anonymous && (
+        <button
+          type="button"
+          onClick={() => setVerVotos((v) => !v)}
+          aria-expanded={verVotos}
+          className="w-full rounded-md py-1 text-center text-xs font-medium text-(--color-acento-fuerte) transition-colors hover:bg-(--color-acento)/10"
+        >
+          {verVotos ? "Ocultar votos" : "Ver votos"}
+        </button>
+      )}
 
       {fallo && (
         <p role="alert" className="text-[11px] text-(--color-error)">

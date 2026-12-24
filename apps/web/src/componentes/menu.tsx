@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useState } from "react";
+import { Flotante, type Punto } from "./flotante";
 
 /**
  * Menú contextual.
@@ -9,10 +10,6 @@ import { useEffect, useRef, useState } from "react";
  * se ve, y el clic derecho, que es lo que la gente hace por costumbre. Solo
  * con el clic derecho nadie lo encontraría; solo con el botón, quien viene de
  * WhatsApp probaría el derecho y no pasaría nada.
- *
- * Va en `fixed` y en el nivel más alto a propósito: dentro de la lista de
- * conversaciones, que tiene `overflow-y-auto`, un menú posicionado dentro se
- * recorta justo cuando se abre en la última fila.
  */
 
 export interface OpcionMenu {
@@ -24,7 +21,7 @@ export interface OpcionMenu {
 }
 
 export function useMenu() {
-  const [punto, setPunto] = useState<{ x: number; y: number } | null>(null);
+  const [punto, setPunto] = useState<Punto | null>(null);
   return {
     punto,
     abierto: punto !== null,
@@ -47,59 +44,12 @@ export function useMenu() {
 export function Menu({
   punto, opciones, onCerrar,
 }: {
-  punto: { x: number; y: number } | null;
+  punto: Punto | null;
   opciones: readonly OpcionMenu[];
   onCerrar: () => void;
 }) {
-  const caja = useRef<HTMLDivElement>(null);
-  const [ajuste, setAjuste] = useState<{ left: number; top: number } | null>(null);
-
-  useEffect(() => {
-    if (!punto) { setAjuste(null); return; }
-    const el = caja.current;
-    if (!el) return;
-    // Se mide DESPUÉS de pintar y se corrige: abierto cerca del borde
-    // derecho o del pie, un menú de ancho fijo se sale de la pantalla.
-    const r = el.getBoundingClientRect();
-    setAjuste({
-      left: Math.min(punto.x, window.innerWidth - r.width - 8),
-      top: Math.min(punto.y, window.innerHeight - r.height - 8),
-    });
-  }, [punto]);
-
-  useEffect(() => {
-    if (!punto) return;
-    const fuera = (e: MouseEvent): void => {
-      if (!caja.current?.contains(e.target as Node)) onCerrar();
-    };
-    const tecla = (e: KeyboardEvent): void => { if (e.key === "Escape") onCerrar(); };
-    // `capture` para enterarse antes de que el clic llegue a la fila de debajo
-    // y la abra, que es lo que pasaría al elegir «cerrar» pulsando fuera.
-    document.addEventListener("mousedown", fuera, true);
-    document.addEventListener("keydown", tecla);
-    // Al desplazar, el menú dejaría de apuntar a lo que se eligió.
-    window.addEventListener("scroll", onCerrar, true);
-    return () => {
-      document.removeEventListener("mousedown", fuera, true);
-      document.removeEventListener("keydown", tecla);
-      window.removeEventListener("scroll", onCerrar, true);
-    };
-  }, [punto, onCerrar]);
-
-  if (!punto) return null;
-
   return (
-    <div
-      ref={caja}
-      role="menu"
-      className="fixed z-50 min-w-48 overflow-hidden rounded-xl border border-(--color-borde) bg-(--color-panel) py-1 shadow-[0_8px_28px_rgba(0,0,0,0.18)]"
-      style={{
-        left: ajuste?.left ?? punto.x,
-        top: ajuste?.top ?? punto.y,
-        // Invisible hasta medir: así no se ve saltar de sitio.
-        visibility: ajuste ? "visible" : "hidden",
-      }}
-    >
+    <Flotante punto={punto} onCerrar={onCerrar} role="menu" className="min-w-48 py-1">
       {opciones.map((o, i) => {
         const anterior = opciones[i - 1];
         return (
@@ -126,6 +76,6 @@ export function Menu({
           </div>
         );
       })}
-    </div>
+    </Flotante>
   );
 }

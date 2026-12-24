@@ -8,3 +8,6 @@ export * from "./automation.js";
 export * from "./nombres.js";
 export * from "./vcard.js";
 export * from "./llamadas.js";
+export * from "./reacciones.js";
+export * from "./encuestas.js";
+export * from "./colas.js";

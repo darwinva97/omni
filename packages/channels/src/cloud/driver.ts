@@ -7,7 +7,7 @@ import {
 import {
   EventEmitterBase,
   type ChannelDriver, type ConnectRequest, type ConnectResult,
-  type DownloadedMedia, type LineStatus, type OutboundCommand, type SendReceipt,
+  type DownloadedMedia, type LineStatus, type MessageTarget, type OutboundCommand, type SendReceipt,
 } from "../port.js";
 import type { CloudInboundMessage, CloudSendResponse, CloudWebhookPayload } from "./types.js";
 
@@ -378,20 +378,20 @@ export class CloudDriver extends EventEmitterBase implements ChannelDriver {
     }
   }
 
-  async react(lineId: LineId, chat: Address, providerMessageId: string, emoji: string): Promise<void> {
+  async react(lineId: LineId, chat: Address, target: MessageTarget, emoji: string): Promise<void> {
     const line = this.#require(lineId);
     await this.#post(line, `/${line.phoneNumberId}/messages`, {
       messaging_product: "whatsapp",
       to: chat.local,
       type: "reaction",
-      reaction: { message_id: providerMessageId, emoji },
+      reaction: { message_id: target.id, emoji },
     });
   }
 
-  async markRead(lineId: LineId, _chat: Address, ids: readonly string[]): Promise<void> {
+  async markRead(lineId: LineId, _chat: Address, targets: readonly MessageTarget[]): Promise<void> {
     const line = this.#require(lineId);
     // Meta marca de uno en uno; no hay operación por lote.
-    for (const id of ids) {
+    for (const { id } of targets) {
       await this.#post(line, `/${line.phoneNumberId}/messages`, {
         messaging_product: "whatsapp", status: "read", message_id: id,
       });
@@ -457,8 +457,11 @@ export class CloudDriver extends EventEmitterBase implements ChannelDriver {
 
     if (m.type === "reaction" && m.reaction) {
       await this.emit("message.reaction", line.orgId, lineId, {
-        key: { id: m.reaction.message_id, remoteJid: chat.value, fromMe: false },
-        emoji: m.reaction.emoji,
+        // De quién es el mensaje no lo dice Meta: lo sabe quien lo tenga guardado.
+        key: { id: m.reaction.message_id, remoteJid: chat.value },
+        // Al retirarla, el campo no viene vacío: no viene.
+        emoji: m.reaction.emoji ?? "",
+        reactor: chat.value, fromMe: false, at: Number(m.timestamp) * 1000,
       });
       return;
     }
@@ -474,7 +477,6 @@ export class CloudDriver extends EventEmitterBase implements ChannelDriver {
       raw: m,
     };
     await this.emit("message.received", line.orgId, lineId, payload);
-    await this.emit("message.upsert", line.orgId, lineId, payload);
   }
 
   // ---------------------------------------------------------------- HTTP

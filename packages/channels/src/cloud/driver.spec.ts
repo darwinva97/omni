@@ -181,6 +181,20 @@ describe("ingesta por webhook", () => {
     expect(eventos.some((e) => e.event === "message.received")).toBe(false);
   });
 
+  it("dice quién reaccionó, y al quitarla —Meta no manda el emoji— que la quitó", async () => {
+    const { driver, eventos } = await conectado();
+    const de = { from: "51988777666", type: "reaction" as const };
+    await driver.ingestWebhook(LINE, webhook({ messages: [
+      { ...de, id: "wamid.R1", timestamp: "1800000003", reaction: { message_id: "wamid.OUT1", emoji: "👍" } },
+      { ...de, id: "wamid.R2", timestamp: "1800000004", reaction: { message_id: "wamid.OUT1" } },
+    ] }));
+    const reacciones = eventos.filter((e) => e.event === "message.reaction").map((e) => e.data);
+    expect(reacciones).toMatchObject([
+      { emoji: "👍", reactor: "51988777666@s.whatsapp.net", fromMe: false, at: 1_800_000_003_000 },
+      { emoji: "", reactor: "51988777666@s.whatsapp.net", fromMe: false },
+    ]);
+  });
+
   it("procesa varios cambios en una sola entrega", async () => {
     // Meta agrupa: tratar solo el primero pierde mensajes en horas punta.
     const { driver } = await conectado();

@@ -1431,10 +1431,45 @@ export const COMMANDS: readonly Command[] = [
       { name: "de", required: true, description: "Quién escribe" },
       { name: "texto", required: true, description: "Qué escribe" },
     ],
-    flags: [{ name: "chat", description: "Para simular un grupo" }],
+    flags: [
+      { name: "chat", description: "Para simular un grupo" },
+      { name: "encuesta", description: "Las opciones, separadas por comas: el texto es la pregunta" },
+    ],
     run: (c, a) => c.request("POST", `/v1/sandbox/lines/${req(a, 0, "linea")}/inbound`, {
       from: req(a, 1, "de"), text: req(a, 2, "texto"),
       ...(flag(a, "chat") ? { chat: flag(a, "chat") } : {}),
+      ...(flag(a, "encuesta")
+        ? { poll: { options: flag(a, "encuesta")!.split(",").map((o) => o.trim()).filter(Boolean) } } : {}),
+    }),
+  },
+  {
+    name: "sandbox:reaccionar",
+    summary: "Fabricar la reacción de otra persona; sin emoji la retira",
+    operation: "POST /v1/sandbox/lines/{lineId}/reaction",
+    args: [
+      { name: "linea", required: true, description: "Identificador de la línea" },
+      { name: "de", required: true, description: "Quién reacciona" },
+      { name: "chat", required: true, description: "Dirección del chat" },
+      { name: "mensaje", required: true, description: "Identificador del proveedor" },
+      { name: "emoji", required: false, description: "Vacío retira la reacción" },
+    ],
+    run: (c, a) => c.request("POST", `/v1/sandbox/lines/${req(a, 0, "linea")}/reaction`, {
+      from: req(a, 1, "de"), chat: req(a, 2, "chat"), messageId: req(a, 3, "mensaje"), emoji: a.positional[4] ?? "",
+    }),
+  },
+  {
+    name: "sandbox:votar",
+    summary: "Fabricar el voto de otra persona; sin opciones lo retira",
+    operation: "POST /v1/sandbox/lines/{lineId}/vote",
+    args: [
+      { name: "linea", required: true, description: "Identificador de la línea" },
+      { name: "de", required: true, description: "Quién vota" },
+      { name: "chat", required: true, description: "Dirección del chat" },
+      { name: "mensaje", required: true, description: "Identificador de la encuesta" },
+      { name: "opciones", required: false, description: "Las opciones elegidas, cada una un argumento" },
+    ],
+    run: (c, a) => c.request("POST", `/v1/sandbox/lines/${req(a, 0, "linea")}/vote`, {
+      from: req(a, 1, "de"), chat: req(a, 2, "chat"), messageId: req(a, 3, "mensaje"), options: a.positional.slice(4),
     }),
   },
   {

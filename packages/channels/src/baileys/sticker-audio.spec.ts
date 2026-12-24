@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
+import { proto } from "baileys";
 import { asLineId, type EventEnvelope } from "@omni/shared";
-import { BaileysDriver, desenvolverStickerConAudio, messageKind } from "./driver.js";
+import { contenido, messageKind } from "./contenido.js";
+import { BaileysDriver } from "./driver.js";
 import { createFakeSocket } from "./fake-socket.js";
 
 /*
@@ -28,21 +30,19 @@ const comoLlega = () => ({
 });
 
 describe("sticker con audio", () => {
-  it("se desenvuelve: queda un sticker con su sonido dentro", () => {
+  it("es un sticker con su sonido dentro", () => {
     const m = comoLlega();
-    desenvolverStickerConAudio(m);
-    const msg = m.message as Record<string, unknown>;
-    expect(msg["audioStickerMessage"]).toBeUndefined();
-    expect(msg["messageContextInfo"]).toBeDefined();
-    const sticker = msg["stickerMessage"] as { audioMessage?: { seconds?: number } };
+    const sticker = contenido(m)?.["stickerMessage"] as { audioMessage?: { seconds?: number } };
     expect(sticker.audioMessage?.seconds).toBe(5);
     expect(messageKind(m as never)).toBe("sticker");
   });
 
-  it("un mensaje sin envoltorio no se toca", () => {
-    const m = { message: { conversation: "hola" } };
-    desenvolverStickerConAudio(m);
-    expect(m.message).toEqual({ conversation: "hola" });
+  it("el protocolo de la librería lo conoce: no se pierde al releerlo de la base", () => {
+    // Un campo que `proto` no conoce desaparece al pasar por él, sin avisar.
+    const m = { message: proto.Message.fromObject(comoLlega().message) };
+    expect(messageKind(m as never)).toBe("sticker");
+    expect((contenido(m)?.["stickerMessage"] as { audioMessage?: { seconds?: number } }).audioMessage?.seconds)
+      .toBe(5);
   });
 
   it("llega a la ingesta como sticker, no como mensaje no compatible", async () => {

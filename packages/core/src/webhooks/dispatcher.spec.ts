@@ -127,6 +127,20 @@ describe("despacho de webhooks", () => {
     await h.queue.close();
   });
 
+  it("el receptor recibe el evento entero, y de la entrega se apunta sin el nodo original", async () => {
+    const h = harness([endpoint()], ok);
+    const worker = h.dispatcher.startWorker();
+    const e = envelope();
+    await h.dispatcher.dispatch({ ...e, data: { ...e.data as object, raw: { jpegThumbnail: "x".repeat(5000) } } });
+    await settle();
+    await worker.stop();
+    expect(JSON.parse(h.calls[0]!.body).data.raw.jpegThumbnail).toHaveLength(5000);
+    expect(h.records[0]).toMatchObject({
+      endpointId: "ep1", orgId: "o1", lineId: "l1", event: "message.received", payload: { text: "hola" },
+    });
+    expect(h.records[0]!.payload).not.toHaveProperty("raw");
+  });
+
   it("el mismo evento no se encola dos veces para el mismo endpoint", async () => {
     const h = harness([endpoint()], ok);
     await h.dispatcher.dispatch(envelope());

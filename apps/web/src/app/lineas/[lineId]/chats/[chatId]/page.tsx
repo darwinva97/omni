@@ -30,15 +30,16 @@ export default async function ChatAbierto({
    * lo que queda debajo no lo incluye. Parecía no haberse enviado cuando sí.
    */
   async function enviar(
-    texto: string, replyTo?: string, mentions?: string[],
+    texto: string,
+    // Lo pone el navegador: si el envío se reintenta —por recarga, por red— el
+    // destinatario recibe UN mensaje, no dos.
+    clientMessageId: string,
+    replyTo?: string, mentions?: string[],
   ): Promise<Mensaje | null> {
     "use server";
     const limpio = texto.trim();
     if (!limpio) return null;
 
-    // `clientMessageId` propio: si el envío se reintenta —por recarga, por
-    // red— el destinatario recibe UN mensaje, no dos.
-    const clientMessageId = `panel-${crypto.randomUUID()}`;
     const res = await apiFetch<{ clientMessageId: string; messageId: string; state: string }>(
       `/v1/lines/${lineId}/messages`,
       {

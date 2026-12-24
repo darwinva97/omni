@@ -1,11 +1,10 @@
 import { and, eq, isNull, or } from "drizzle-orm";
 import { WebhookDispatcher, type DeliveryRecord, type WebhookEndpoint } from "@omni/core";
 import {
-  PostgresJobQueue, ensurePlatformSchema, MemoryJobQueue,
+  PostgresJobQueue, ensurePlatformSchema, limpiarPlataforma, MemoryJobQueue,
   type JobQueue, type Subscription,
 } from "@omni/platform";
-import { createDatabase, webhookDeliveryTable, webhookEndpointTable } from "@omni/db";
-import { runMaintenance } from "./maintenance.js";
+import { createDatabase, runMaintenance, webhookDeliveryTable, webhookEndpointTable } from "@omni/db";
 
 /**
  * Proceso trabajador.
@@ -71,9 +70,11 @@ const suscripciones: Subscription[] = [dispatcher.startWorker(concurrencia)];
 const mantenimiento = async (): Promise<void> => {
   try {
     const r = await runMaintenance(dbh.db);
+    const p = await limpiarPlataforma(dbh.sql);
     console.log(
       `mantenimiento: ${r.particiones} particiones · ` +
-        `${r.entregasPurgadas} entregas purgadas · ${r.mediosCaducados} medios caducados`,
+        `${r.entregasPurgadas} entregas purgadas · ${r.mediosCaducados} medios caducados · ` +
+        `${p.trabajos} trabajos y ${p.claves} claves caducadas`,
     );
   } catch (err) {
     // Un fallo de mantenimiento no puede tumbar la entrega de webhooks.

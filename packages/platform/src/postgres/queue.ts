@@ -27,15 +27,28 @@ function toMillis(v: Date | string | number): number {
 const WAKE_CHANNEL = "omni.job";
 
 export interface PostgresJobQueueOptions {
-  /** Duración del arrendamiento de un trabajo reclamado. */
+  /**
+   * Duración del arrendamiento de un trabajo reclamado. Si el proceso muere, es
+   * lo que tarda otro en recogerlo; mientras el trabajo corre, se renueva.
+   */
   readonly leaseSeconds?: number;
+  /**
+   * Hasta cuándo se renueva. Un trabajo que tarda más es que se ha quedado
+   * colgado, y no puede tener parada su partición para siempre.
+   */
+  readonly maxRunSeconds?: number;
   /** Primera espera tras encontrar la cola vacía. Se duplica en cada vuelta sin trabajo. */
   readonly idleMinMs?: number;
   /**
-   * Tope de la espera sin trabajo. Es la red de seguridad: si se pierde un
-   * aviso, ningún trabajo tarda más que esto en recogerse.
+   * Tope de la espera sin trabajo cuando NO se puede escuchar `NOTIFY`. Es la
+   * red de seguridad: sin avisos, ningún trabajo tarda más que esto.
    */
   readonly idleMaxMs?: number;
+  /**
+   * Tope de la espera mientras el `LISTEN` está vivo. Ahí el sondeo solo cubre
+   * un aviso perdido, así que puede ser mucho más largo.
+   */
+  readonly idleListeningMs?: number;
   /**
    * Avisar entre procesos con `LISTEN`/`NOTIFY`. Ocupa una conexión dedicada
    * por proceso (la de `listen` de postgres.js), no una por cola.
@@ -57,19 +70,29 @@ type Waker = (delayMs: number) => void;
  *
  * - Con trabajo, sin pausa: se reclama hasta llenar `concurrency` y cada
  *   trabajo que termina vuelve a reclamar.
- * - Sin trabajo, la espera crece de `idleMinMs` a `idleMaxMs` duplicándose.
- *   Antes era un `setInterval` de 20 ms por cola: con Omni ocioso, cien o
- *   doscientas consultas por segundo contra `omni_job` y un tercio de núcleo
- *   en la API y otro tanto en Postgres, sin hacer nada.
+ * - Sin trabajo, la espera crece de `idleMinMs` a su tope duplicándose. Antes
+ *   era un `setInterval` de 20 ms por cola: con Omni ocioso, cien o doscientas
+ *   consultas por segundo contra `omni_job` y un tercio de núcleo en la API y
+ *   otro tanto en Postgres, sin hacer nada.
  * - Encolar despierta: en el mismo proceso, directamente; entre procesos
- *   (API y worker separados), con `NOTIFY`. Si el `LISTEN` se cae, el tope de
- *   la espera garantiza que el trabajo se recoge igual, solo que más tarde.
+ *   (API y worker separados), con `NOTIFY`. Por eso, mientras se escucha, el
+ *   tope es largo (`idleListeningMs`). Si el `LISTEN` se cae baja a
+ *   `idleMaxMs`, y el trabajo se recoge igual, solo que más tarde.
+ * - Antes de una espera larga se mira a qué hora vence el próximo trabajo
+ *   diferido, para no recoger tarde un reintento de antes de reiniciar.
+ *
+ * Un trabajo hecho se BORRA. Antes se quedaba marcado, con su carga entera: en
+ * un mes eran dieciséis mil filas y 45 MB que nadie volvía a leer, y que cada
+ * reclamo tenía que esquivar. Solo se quedan los que agotan sus intentos, con
+ * su error, hasta que los purga el mantenimiento (`limpiarPlataforma`).
  */
 export class PostgresJobQueue implements JobQueue {
   readonly #sql: Sql;
   readonly #leaseSeconds: number;
+  readonly #maxRunSeconds: number;
   readonly #idleMinMs: number;
   readonly #idleMaxMs: number;
+  readonly #idleListeningMs: number;
   readonly #notifications: boolean;
   /** Consumidores vivos de cada cola en este proceso. */
   readonly #wakers = new Map<string, Set<Waker>>();
@@ -79,13 +102,17 @@ export class PostgresJobQueue implements JobQueue {
   #listener: Promise<{ unlisten(): Promise<void> } | null> | null = null;
   /** Una consulta de reclamo falló: al volver la base se rehace el `LISTEN`. */
   #dbTrouble = false;
+  /** El `LISTEN` está puesto: lo que encole otro proceso nos va a avisar. */
+  #listening = false;
   #closed = false;
 
   constructor(sql: Sql, opts: PostgresJobQueueOptions = {}) {
     this.#sql = sql;
     this.#leaseSeconds = opts.leaseSeconds ?? 60;
+    this.#maxRunSeconds = opts.maxRunSeconds ?? 600;
     this.#idleMinMs = Math.max(1, opts.idleMinMs ?? 20);
     this.#idleMaxMs = Math.max(this.#idleMinMs, opts.idleMaxMs ?? 1000);
+    this.#idleListeningMs = Math.max(this.#idleMaxMs, opts.idleListeningMs ?? 15_000);
     this.#notifications = opts.notifications ?? true;
   }
 
@@ -119,12 +146,14 @@ export class PostgresJobQueue implements JobQueue {
   #listen(): void {
     if (!this.#notifications || this.#closed) return;
     const previous = this.#listener;
+    this.#listening = false;
     this.#listener = (async () => {
       const old = await previous;
       await old?.unlisten().catch(() => {});
       try {
         const l = await this.#sql.listen(WAKE_CHANNEL, (queue) => this.#wake(queue), () => this.#wakeAll());
         if (this.#closed) { await l.unlisten().catch(() => {}); return null; }
+        this.#listening = true;
         return l;
       } catch {
         this.#dbTrouble = true;
@@ -158,26 +187,26 @@ export class PostgresJobQueue implements JobQueue {
      * de su objeto. Con el parámetro declarado texto no hay inferencia que
      * pueda fallar ni doble codificación.
      */
+    /*
+     * Se avisa EN LA MISMA sentencia en que se guarda: una transacción y no
+     * dos. Un trabajo diferido no avisa a otros procesos (despertarían para no
+     * encontrar nada): lo recogen a su hora, que miran antes de dormirse.
+     */
+    const avisar = this.#notifications && delayMs === 0;
     const rows = await this.#sql<{ id: string }[]>`
-      INSERT INTO omni_job (id, queue, payload, partition_key, max_attempts, backoff_ms, run_at, idempotency_key)
-      VALUES (${id}, ${queue}, ${JSON.stringify(payload)}::text::jsonb, ${opts.partitionKey ?? null},
-              ${opts.maxAttempts ?? 5}, ${opts.backoffMs ?? 1000},
-              now() + ${delayMs}::bigint * interval '1 millisecond', ${opts.idempotencyKey ?? null})
-      ON CONFLICT DO NOTHING
-      RETURNING id`;
+      WITH nuevo AS (
+        INSERT INTO omni_job (id, queue, payload, partition_key, max_attempts, backoff_ms, run_at, idempotency_key)
+        VALUES (${id}, ${queue}, ${JSON.stringify(payload)}::text::jsonb, ${opts.partitionKey ?? null},
+                ${opts.maxAttempts ?? 5}, ${opts.backoffMs ?? 1000},
+                now() + ${delayMs}::bigint * interval '1 millisecond', ${opts.idempotencyKey ?? null})
+        ON CONFLICT DO NOTHING
+        RETURNING id
+      )
+      SELECT id, CASE WHEN ${avisar}::boolean THEN pg_notify(${WAKE_CHANNEL}, ${queue}) END FROM nuevo`;
 
     if (rows.length > 0) {
-      /*
-       * Avisar a quien consuma. Un trabajo diferido no avisa a otros procesos
-       * (despertarían para no encontrar nada): lo recogen al vencer su espera,
-       * como mucho `idleMaxMs` tarde. En este proceso sí se programa el
-       * despertar a su hora. El aviso no hace fallar el encolado: el trabajo ya
-       * está guardado y el sondeo lo encontrará igual.
-       */
+      // En este proceso se despierta directamente, y a su hora si es diferido.
       this.#wake(queue, delayMs);
-      if (this.#notifications && delayMs === 0) {
-        await this.#sql.notify(WAKE_CHANNEL, queue).catch(() => {});
-      }
       return rows[0]!.id;
     }
 
@@ -224,8 +253,14 @@ export class PostgresJobQueue implements JobQueue {
     const wake: Waker = (delayMs) => {
       if (stopped || this.#closed) return;
       // Un despertar diferido más allá del tope no aporta: el sondeo llega antes.
-      if (delayMs > this.#idleMaxMs) return;
-      if (delayMs > 0) deferredDue = Math.min(deferredDue, Date.now() + delayMs);
+      if (delayMs > this.#tope()) return;
+      if (delayMs > 0) {
+        const ahora = Date.now();
+        // Uno ya vencido no cuenta: ganaba al nuevo por ser antes, se daba por
+        // atendido en la vuelta siguiente y el nuevo se olvidaba.
+        const vigente = deferredDue > ahora ? deferredDue : Number.POSITIVE_INFINITY;
+        deferredDue = Math.min(vigente, ahora + delayMs);
+      }
       if (delayMs <= 0 && ticking) { again = true; return; }
       schedule(Math.max(0, delayMs));
     };
@@ -267,12 +302,30 @@ export class PostgresJobQueue implements JobQueue {
       // Lleno: no hace falta temporizador, cada trabajo que termina despierta.
       if (running >= concurrency) return;
       if (claimedAny) idleMs = this.#idleMinMs;
-      let wait = idleMs;
+      let wait = Math.min(idleMs, this.#tope());
       const untilDeferred = deferredDue - Date.now();
-      if (untilDeferred > 0) wait = Math.min(wait, untilDeferred);
-      else deferredDue = Number.POSITIVE_INFINITY;
+      if (untilDeferred > 0) {
+        wait = Math.min(wait, untilDeferred);
+      } else if (deferredDue !== Number.POSITIVE_INFINITY) {
+        /*
+         * Su hora ha pasado. Si no se ha cogido nada es que se ha mirado una
+         * pizca antes de tiempo —el reloj de Node y el de Postgres no van al
+         * milisegundo—: se vuelve a mirar enseguida, y no tras otra espera
+         * larga, que es lo que retrasaba un reintento de cada tres.
+         */
+        deferredDue = Number.POSITIVE_INFINITY;
+        if (!claimedAny) wait = idleMs = this.#idleMinMs;
+      }
+      if (wait > this.#idleMaxMs) {
+        const proximo = await this.#proximo(queue).catch(() => null);
+        // Vencido y sin poder cogerlo: espera a otro de su partición. Si ese es
+        // nuestro, al terminar nos despierta; si es de otro proceso, no.
+        if (proximo !== null) wait = Math.min(wait, proximo > 0 ? proximo : this.#idleMaxMs);
+        // Mientras se preguntaba pudo llegar trabajo.
+        if (again) { again = false; schedule(0); return; }
+      }
       schedule(wait);
-      idleMs = Math.min(idleMs * 2, this.#idleMaxMs);
+      idleMs = Math.min(idleMs * 2, this.#idleListeningMs);
     };
 
     const tick = (): Promise<void> => {
@@ -309,10 +362,28 @@ export class PostgresJobQueue implements JobQueue {
     };
   }
 
+  /** Lo más que se duerme sin mirar: mucho si nos avisan, poco si no. */
+  #tope(): number {
+    return this.#listening && !this.#dbTrouble ? this.#idleListeningMs : this.#idleMaxMs;
+  }
+
+  /** En cuántos ms vence el próximo trabajo diferido de la cola, o `null` si no hay. */
+  async #proximo(queue: string): Promise<number | null> {
+    const rows = await this.#sql<{ ms: number | null }[]>`
+      SELECT (extract(epoch FROM min(greatest(run_at, coalesce(claimed_until, run_at))) - now()) * 1000)::float8 AS ms
+      FROM omni_job WHERE queue = ${queue} AND NOT done`;
+    return rows[0]?.ms ?? null;
+  }
+
   /**
    * Reclama un trabajo. Las dos condiciones sobre `partition_key` son las que
    * dan orden dentro de una partición: no se toca una partición que ya tiene
    * algo en vuelo, y dentro de ella solo se coge el más antiguo.
+   *
+   * La partición es de CADA cola. Sin comparar la cola, los envíos, las
+   * descargas y las fotos de perfil de una línea —que comparten clave— iban
+   * todos en la misma fila: un mensaje recién escrito esperaba a que bajaran
+   * las fotos que hubiera delante.
    */
   async #claim(queue: string): Promise<Row | null> {
     const rows = await this.#sql<Row[]>`
@@ -329,7 +400,7 @@ export class PostgresJobQueue implements JobQueue {
             j.partition_key IS NULL
             OR NOT EXISTS (
               SELECT 1 FROM omni_job b
-              WHERE b.partition_key = j.partition_key AND NOT b.done
+              WHERE b.queue = j.queue AND b.partition_key = j.partition_key AND NOT b.done
                 AND b.claimed_until IS NOT NULL AND b.claimed_until >= now()
             )
           )
@@ -337,7 +408,8 @@ export class PostgresJobQueue implements JobQueue {
             j.partition_key IS NULL
             OR j.seq = (
               SELECT MIN(o.seq) FROM omni_job o
-              WHERE o.partition_key = j.partition_key AND NOT o.done AND o.run_at <= now()
+              WHERE o.queue = j.queue AND o.partition_key = j.partition_key
+                AND NOT o.done AND o.run_at <= now()
             )
           )
         ORDER BY j.run_at, j.seq
@@ -359,17 +431,32 @@ export class PostgresJobQueue implements JobQueue {
      * en uno y en silencio, que es la peor forma de perderlos.
      */
     let ctx: JobContext = { id: row.id, attempt: row.attempt, maxAttempts: row.max_attempts, enqueuedAt: 0 };
+    /*
+     * Subir un vídeo grande tarda más que un arrendamiento. Sin renovarlo, a
+     * los sesenta segundos lo cogía otro consumidor y empezaba a subirlo TAMBIÉN,
+     * con lo que los dos iban más lentos, y a los otros sesenta un tercero.
+     */
+    const limite = Date.now() + this.#maxRunSeconds * 1000;
+    const renovar = setInterval(() => {
+      if (Date.now() > limite) { clearInterval(renovar); return; }
+      // Solo si sigue siendo NUESTRO: una renovación que se cruzara con el final
+      // de este intento volvería a arrendar un trabajo que ya espera el siguiente.
+      void this.#sql`
+        UPDATE omni_job SET claimed_until = now() + ${this.#leaseSeconds} * interval '1 second'
+        WHERE id = ${row.id} AND attempt = ${row.attempt} AND claimed_until IS NOT NULL`.catch(() => {});
+    }, this.#leaseSeconds * 500);
+    renovar.unref();
     try {
       ctx = { ...ctx, enqueuedAt: toMillis(row.enqueued_at) };
       await handler(row.payload, ctx);
-      await this.#sql`UPDATE omni_job SET done = true, claimed_until = NULL WHERE id = ${row.id}`;
+      await this.#sql`DELETE FROM omni_job WHERE id = ${row.id}`;
       return null;
     } catch (err) {
       const error = err instanceof Error ? err : new Error(String(err));
       if (row.attempt >= row.max_attempts) {
         await this.#sql`
           UPDATE omni_job SET done = true, claimed_until = NULL, last_error = ${error.message}
-          WHERE id = ${row.id}`;
+          WHERE id = ${row.id} AND attempt = ${row.attempt}`;
         await opts.onDead?.(row.payload, ctx, error);
         return null;
       } else {
@@ -378,9 +465,11 @@ export class PostgresJobQueue implements JobQueue {
           UPDATE omni_job SET
             run_at = now() + ${delayMs}::bigint * interval '1 millisecond',
             claimed_until = NULL, last_error = ${error.message}
-          WHERE id = ${row.id}`;
+          WHERE id = ${row.id} AND attempt = ${row.attempt}`;
         return delayMs;
       }
+    } finally {
+      clearInterval(renovar);
     }
   }
 

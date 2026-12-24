@@ -67,12 +67,19 @@ export const messageTable = pgTable(
   ],
 );
 
+/**
+ * Quién ha recibido y leído cada mensaje PROPIO de un grupo.
+ *
+ * En un grupo cada participante acusa por separado, y WhatsApp solo enseña el
+ * doble check cuando lo tienen todos, y el azul cuando lo han leído todos. Hace
+ * falta llevar la cuenta. Cuando ya lo han leído todos no hay nada más que
+ * esperar y sus filas se borran: el resultado queda en `message.state`.
+ */
 export const messageReceiptTable = pgTable(
   "message_receipt",
   {
     lineId: text("line_id").notNull().references(() => lineTable.id, { onDelete: "cascade" }),
     providerMessageId: text("provider_message_id").notNull(),
-    /** En grupo, cada participante acusa por separado. */
     participant: text("participant").notNull(),
     state: text("state").$type<DeliveryState>().notNull(),
     at: timestamp("at", { withTimezone: true }).defaultNow().notNull(),
@@ -106,14 +113,30 @@ export const starredMessageTable = pgTable(
   ],
 );
 
+/**
+ * La reacción de CADA persona a cada mensaje: la última, y solo una.
+ *
+ * Es un estado y no un historial. Se guarda aunque el mensaje no esté aquí
+ * —puede ser anterior al enlace—, y por eso no hay clave foránea.
+ */
 export const reactionTable = pgTable(
   "reaction",
   {
     lineId: text("line_id").notNull().references(() => lineTable.id, { onDelete: "cascade" }),
+    /** El mensaje al que se reacciona. */
     providerMessageId: text("provider_message_id").notNull(),
+    /**
+     * Quién reacciona: su teléfono si se sabe, si no su LID; `yo` si es esta
+     * línea. Lo que empieza por `?` es de cuando se apuntaba mal y no se sabe
+     * de quién era (ver `REACTOR_DESCONOCIDO` en @omni/shared).
+     */
     reactor: text("reactor").notNull(),
-    /** Cadena vacía = reacción retirada. Es como lo expresa WhatsApp. */
+    /**
+     * Cadena vacía = la retiró. Es como lo expresa WhatsApp. La fila se queda:
+     * si un aviso viejo llega tarde, su hora dice que ya no vale.
+     */
     emoji: text("emoji").notNull(),
+    /** La hora que puso quien reacciona, no la de llegada. */
     at: timestamp("at", { withTimezone: true }).defaultNow().notNull(),
   },
   (t) => [primaryKey({ columns: [t.lineId, t.providerMessageId, t.reactor] })],
@@ -128,18 +151,30 @@ export const pollTable = pgTable(
     chatId: text("chat_id").notNull(),
     question: text("question").notNull(),
     options: jsonb("options").$type<string[]>().notNull(),
+    /**
+     * La huella de cada opción, cuando la encuesta la trae: en una con fotos no
+     * es la de su nombre, y sin ella los votos no se sabe a qué opción van.
+     */
+    optionHashes: jsonb("option_hashes").$type<(string | null)[]>(),
     allowMultiple: boolean("allow_multiple").notNull().default(false),
+    /** Quien la creó pidió que no se vea quién vota qué. */
+    anonymous: boolean("anonymous").notNull().default(false),
+    /** Cuándo deja de admitir votos, si tiene plazo. */
+    closesAt: timestamp("closes_at", { withTimezone: true }),
     createdBy: text("created_by").notNull(),
     at: timestamp("at", { withTimezone: true }).defaultNow().notNull(),
   },
   (t) => [index("poll_line_msg_idx").on(t.lineId, t.providerMessageId)],
 );
 
+/** El voto de CADA persona: el último, entero. Vacío = lo retiró. */
 export const pollVoteTable = pgTable(
   "poll_vote",
   {
     pollId: text("poll_id").notNull().references(() => pollTable.id, { onDelete: "cascade" }),
+    /** Como `reactor`, pero la propia línea va con su dirección. */
     voter: text("voter").notNull(),
+    /** Las opciones marcadas, por su posición en `poll.options`. */
     selected: jsonb("selected").$type<number[]>().notNull(),
     at: timestamp("at", { withTimezone: true }).defaultNow().notNull(),
   },

@@ -5,7 +5,7 @@ import {
 import {
   EventEmitterBase,
   type ChannelDriver, type ConnectRequest, type ConnectResult,
-  type GroupMetadata, type LineStatus, type OutboundCommand, type SendReceipt,
+  type GroupMetadata, type LineStatus, type MessageTarget, type OutboundCommand, type SendReceipt,
 } from "../port.js";
 
 /**
@@ -322,12 +322,12 @@ export class TelegramDriver extends EventEmitterBase implements ChannelDriver {
   }
 
   async react(
-    lineId: LineId, chat: Address, providerMessageId: string, emoji: string,
+    lineId: LineId, chat: Address, target: MessageTarget, emoji: string,
   ): Promise<void> {
     const line = this.#require(lineId);
     // Una cadena vacía quita la reacción, igual que en los demás drivers.
     await this.#llamar(line, "setMessageReaction", {
-      chat_id: chat.local, message_id: Number(providerMessageId),
+      chat_id: chat.local, message_id: Number(target.id),
       reaction: emoji ? [{ type: "emoji", emoji }] : [],
     });
   }
@@ -417,7 +417,6 @@ export class TelegramDriver extends EventEmitterBase implements ChannelDriver {
       ...(m.chat.type && m.chat.type !== "private" ? { isGroup: true } : {}),
     };
     await this.emit("message.received", line.orgId, lineId, payload);
-    await this.emit("message.upsert", line.orgId, lineId, payload);
   }
 
   // ---------------------------------------------------------------- HTTP

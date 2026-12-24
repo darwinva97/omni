@@ -33,13 +33,16 @@ la API conviene subirlos en horas tranquilas.
 
 ## Piezas
 
+Todo corre en **nodo2**, también su Postgres y sus adjuntos: el disco de nodo1 es lento y es
+el de etcd. Por eso se retiró del 13 al 24 de diciembre de 2026.
+
 | Pieza | En k3s |
 |---|---|
 | API (`node apps/api/dist/main.js`) | Deployment `omni-api`, **1 réplica, `Recreate`**: dos procesos a la vez pelearían por las mismas sesiones de WhatsApp. Escucha en `0.0.0.0` (`HOST`). |
 | Panel (`next start`) | Deployment `omni-web` |
 | Postgres | Instancia compartida de aplicaciones `datos/pg-apps`, base y rol `omni` (Secret `pg-omni`). Las migraciones se aplican al arrancar la API. |
-| Medios | Garage, bucket `omni-media`. Los bytes van por la red interna (`S3_ENDPOINT`); las URLs de descarga se firman contra `S3_PUBLIC_ENDPOINT` (`https://s3.bezenti.com`). |
-| Secretos | Secrets de Kubernetes generados en el clúster: `omni-master` (clave maestra), `omni-oidc`, `pg-omni`, `omni-s3` |
+| Medios | Garage, bucket `omni-media`. Los bytes van por la red interna (`S3_ENDPOINT`); las URLs de descarga se firman contra `S3_PUBLIC_ENDPOINT` (`https://garage.bezenti.com`). |
+| Secretos | En OpenBao, `app-omni/`: `maestra` (clave maestra) y `s3` (`bootstrap/04-omni.sh` de infra-contabo). Generados en el clúster: `omni-oidc` y `pg-omni`. |
 | Rutas | Un solo nombre: `/v1`, `/health`, `/docs`, `/openapi.json`, `/compat` y `/mcp` van a la API; el resto, al panel |
 
 Una sola imagen sirve para las dos piezas; cambia el comando:
@@ -51,7 +54,7 @@ docker run -w /app/apps/web omni node_modules/.bin/next start -p 4011  # panel
 ```
 
 `OMNI_MASTER_KEY` cifra las credenciales de **todas** las líneas: perderla es
-perder todas las sesiones. Vive en OpenBao (`omni/master-key`).
+perder todas las sesiones. Vive en OpenBao (`app-omni/maestra`).
 
 ## Entrar
 

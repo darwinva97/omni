@@ -26,8 +26,13 @@ interface Facts {
   readonly isGroup: boolean;
   readonly hasMedia: boolean;
   readonly kind: string;
-  readonly chat: string;
-  readonly sender: string;
+  /**
+   * Las direcciones de la conversación y de quien escribe. WhatsApp nombra a la
+   * misma persona por su teléfono o por su LID, y quien configura el filtro
+   * pone la que conoce: vale cualquiera de las dos.
+   */
+  readonly chats: readonly string[];
+  readonly senders: readonly string[];
   readonly body: string;
   readonly mentionsMe: boolean;
 }
@@ -36,15 +41,17 @@ interface Facts {
 export function factsOf(envelope: EventEnvelope, selfAddress?: string): Facts {
   const d = (envelope.data ?? {}) as Record<string, unknown>;
   const key = (d["key"] ?? {}) as Record<string, unknown>;
-  const chat = String(key["remoteJid"] ?? d["chat"] ?? "");
+  const direcciones = (...vs: unknown[]): string[] =>
+    vs.filter((v): v is string => typeof v === "string" && v !== "");
+  const chats = direcciones(key["remoteJid"] ?? d["chat"], key["remoteJidAlt"], d["chatId"]);
   const mentions = Array.isArray(d["mentions"]) ? (d["mentions"] as string[]) : [];
   return {
     fromMe: key["fromMe"] === true,
-    isGroup: chat.endsWith("@g.us"),
+    isGroup: chats.some((c) => c.endsWith("@g.us")),
     hasMedia: d["mediaKey"] !== undefined || d["media"] !== undefined,
     kind: String(d["kind"] ?? "unknown"),
-    chat,
-    sender: String(key["participant"] ?? chat),
+    chats,
+    senders: key["participant"] ? direcciones(key["participant"], key["participantAlt"]) : chats,
     body: String(d["text"] ?? d["body"] ?? ""),
     mentionsMe: selfAddress !== undefined && mentions.includes(selfAddress),
   };
@@ -64,9 +71,9 @@ export function passesFilter(
   if (filter.hasMedia !== undefined && f.hasMedia !== filter.hasMedia) return false;
   if (filter.mentionsMe !== undefined && f.mentionsMe !== filter.mentionsMe) return false;
   if (filter.kinds && !filter.kinds.includes(f.kind)) return false;
-  if (filter.chatIn && !filter.chatIn.includes(f.chat)) return false;
-  if (filter.chatNotIn?.includes(f.chat)) return false;
-  if (filter.senderIn && !filter.senderIn.includes(f.sender)) return false;
+  if (filter.chatIn && !f.chats.some((c) => filter.chatIn!.includes(c))) return false;
+  if (f.chats.some((c) => filter.chatNotIn?.includes(c))) return false;
+  if (filter.senderIn && !f.senders.some((s) => filter.senderIn!.includes(s))) return false;
   if (filter.bodyContains && !f.body.toLowerCase().includes(filter.bodyContains.toLowerCase())) return false;
   if (filter.bodyMatches) {
     let re: RegExp;

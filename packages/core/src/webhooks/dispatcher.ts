@@ -45,8 +45,26 @@ export interface DispatcherDeps {
 
 interface DeliveryJob {
   readonly endpoint: WebhookEndpoint;
-  readonly envelope: EventEnvelope;
+  /**
+   * Lo que se manda, ya en texto: es lo que se firma y no puede cambiar entre
+   * reintentos. El evento va aquí y nada más; iba dos veces, y con una foto
+   * cada trabajo pesaba el doble.
+   */
   readonly body: string;
+}
+
+/**
+ * De qué era una entrega, para apuntarla: el evento sin su nodo original.
+ *
+ * El nodo pesa mucho más que el resto —lleva miniaturas—, ya está guardado con
+ * el mensaje, y se copiaba una vez por intento.
+ */
+function deQueEra({ endpoint, body }: DeliveryJob): Pick<
+  DeliveryRecord, "endpointId" | "orgId" | "lineId" | "event" | "payload"
+> {
+  const { event, orgId, lineId, data } = JSON.parse(body) as EventEnvelope<Record<string, unknown> | null>;
+  const { raw: _raw, ...payload } = data ?? {};
+  return { endpointId: endpoint.id, orgId, lineId, event, payload };
 }
 
 export const WEBHOOK_QUEUE = "webhooks";
@@ -94,7 +112,7 @@ export class WebhookDispatcher {
 
       await this.#queue.enqueue<DeliveryJob>(
         WEBHOOK_QUEUE,
-        { endpoint, envelope, body },
+        { endpoint, body },
         {
           maxAttempts: endpoint.maxAttempts,
           backoffMs: endpoint.backoffMs ?? 1000,
@@ -135,9 +153,8 @@ export class WebhookDispatcher {
         } catch (err) {
           const error = err instanceof Error ? err.message : String(err);
           await this.#deps.recordDelivery({
-            endpointId: job.endpoint.id, orgId: job.envelope.orgId, lineId: job.envelope.lineId,
-            event: job.envelope.event, attempt: ctx.attempt, status: "failed",
-            error, durationMs: this.#now() - started, payload: job.envelope.data,
+            ...deQueEra(job), attempt: ctx.attempt, status: "failed",
+            error, durationMs: this.#now() - started,
           });
           throw new Error(`entrega fallida: ${error}`);
         }
@@ -147,19 +164,15 @@ export class WebhookDispatcher {
 
         if (!response.ok) {
           await this.#deps.recordDelivery({
-            endpointId: job.endpoint.id, orgId: job.envelope.orgId, lineId: job.envelope.lineId,
-            event: job.envelope.event, attempt: ctx.attempt, status: "failed",
-            responseStatus: response.status, responseBody: text.slice(0, 2000),
-            durationMs, payload: job.envelope.data,
+            ...deQueEra(job), attempt: ctx.attempt, status: "failed",
+            responseStatus: response.status, responseBody: text.slice(0, 2000), durationMs,
           });
           throw new Error(`el receptor respondió ${response.status}`);
         }
 
         await this.#deps.recordDelivery({
-          endpointId: job.endpoint.id, orgId: job.envelope.orgId, lineId: job.envelope.lineId,
-          event: job.envelope.event, attempt: ctx.attempt, status: "delivered",
-          responseStatus: response.status, responseBody: text.slice(0, 2000),
-          durationMs, payload: job.envelope.data,
+          ...deQueEra(job), attempt: ctx.attempt, status: "delivered",
+          responseStatus: response.status, responseBody: text.slice(0, 2000), durationMs,
         });
       },
       {
@@ -167,9 +180,8 @@ export class WebhookDispatcher {
         onDead: async (payload, ctx, error) => {
           const job = payload as DeliveryJob;
           await this.#deps.recordDelivery({
-            endpointId: job.endpoint.id, orgId: job.envelope.orgId, lineId: job.envelope.lineId,
-            event: job.envelope.event, attempt: ctx.attempt, status: "dead",
-            error: error.message, durationMs: 0, payload: job.envelope.data,
+            ...deQueEra(job), attempt: ctx.attempt, status: "dead",
+            error: error.message, durationMs: 0,
           });
         },
       },

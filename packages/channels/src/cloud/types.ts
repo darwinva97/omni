@@ -55,7 +55,7 @@ export interface CloudInboundMessage {
   sticker?: { id: string; mime_type: string };
   location?: { latitude: number; longitude: number; name?: string; address?: string };
   contacts?: unknown[];
-  reaction?: { message_id: string; emoji: string };
+  reaction?: { message_id: string; emoji?: string };
   context?: { from: string; id: string };
   errors?: CloudError["error"][];
 }

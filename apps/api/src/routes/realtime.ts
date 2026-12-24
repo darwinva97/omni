@@ -80,11 +80,24 @@ export function registerWebSocketRoute(
 
     return {
       onOpen: (_evt, ws) => {
-        // 4001: el acceso de esta persona cambió; el panel reconecta con billete nuevo.
-        void gateway.añadir(id, payload, (texto) => ws.send(texto), () => ws.close(4001, "acceso cambiado"));
-        ws.send(JSON.stringify({ type: "ready", orgId: payload.orgId }));
+        // El socket de verdad, que Hono no tapa: el latido y lo que tiene en
+        // cola no están en la interfaz del navegador.
+        const crudo = ws.raw as { ping(): void; on(e: "pong", f: () => void): void; bufferedAmount: number } | undefined;
+        crudo?.on("pong", () => { gateway.vivo(id); });
+        /*
+         * «Listo» se dice cuando ya se está escuchando, no antes: el panel pide
+         * entonces lo que se perdió, y lo que pasara entre medias no estaría ni
+         * en lo uno ni en lo otro.
+         */
+        void gateway.añadir(id, payload, {
+          enviar: (texto) => { ws.send(texto); },
+          cerrar: (codigo, motivo) => { ws.close(codigo, motivo); },
+          ...(crudo ? { latir: () => { crudo.ping(); }, porSalir: () => crudo.bufferedAmount } : {}),
+        }).then(() => { ws.send(JSON.stringify({ type: "ready", orgId: payload.orgId })); })
+          .catch(() => { ws.close(1011, "no se pudo escuchar"); });
       },
       onMessage: (evt, ws) => {
+        gateway.vivo(id);
         const mensaje = parseMensajeCliente(String(evt.data));
         if (!mensaje) {
           ws.send(JSON.stringify({ type: "error", detail: "mensaje no reconocido" }));
@@ -94,11 +107,8 @@ export function registerWebSocketRoute(
           ws.send(JSON.stringify({ type: "pong" }));
           return;
         }
-        gateway.suscribir(id, { events: mensaje.events ?? [], lines: mensaje.lines ?? [] });
-        ws.send(JSON.stringify({
-          type: "subscribed",
-          events: mensaje.events ?? [], lines: mensaje.lines ?? [],
-        }));
+        gateway.suscribir(id, mensaje.filters);
+        ws.send(JSON.stringify({ type: "subscribed", filters: mensaje.filters }));
       },
       onClose: () => { void gateway.quitar(id); },
       onError: () => { void gateway.quitar(id); },

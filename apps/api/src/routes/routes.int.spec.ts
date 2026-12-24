@@ -627,8 +627,8 @@ run("lo pendiente que WhatsApp entrega otra vez al reconectar", () => {
   });
 });
 
-run("stickers con audio guardados como no compatibles", () => {
-  it("se reparan: pasan a sticker y se encola su descarga", async () => {
+run("lo que se guardó como no compatible", () => {
+  it("un sticker con audio se lee otra vez: pasan a sticker y se encola su descarga", async () => {
     const raw = {
       key: { id: "SBX-sticker-audio", remoteJid: "51900222111@s.whatsapp.net", fromMe: false },
       raw: {
@@ -646,11 +646,13 @@ run("stickers con audio guardados como no compatibles", () => {
       VALUES ('m-sticker-audio', now(), ${LINE}, '51900222111@s.whatsapp.net', 'SBX-sticker-audio',
               '51900222111@s.whatsapp.net', false, 'unknown', ${JSON.stringify(raw)}::jsonb, 'delivered')`;
 
-    expect(await container.runtime.repararStickersConAudio()).toBe(1);
+    // Se hace una vez por versión del lector, y esta base ya la ha hecho.
+    await dbh.sql`DELETE FROM omni_kv WHERE key LIKE 'relectura:%'`;
+    expect((await container.runtime.releerIncompatibles()).leidos).toBeGreaterThanOrEqual(1);
     const [fila] = await dbh.sql`SELECT kind FROM message WHERE id = 'm-sticker-audio'`;
     expect(fila?.["kind"]).toBe("sticker");
-    // Repetirlo no vuelve a tocar nada.
-    expect(await container.runtime.repararStickersConAudio()).toBe(0);
+    // Repetirlo no vuelve a recorrer la tabla.
+    expect(await container.runtime.releerIncompatibles()).toEqual({ leidos: 0, ocultos: 0 });
   });
 });
 
@@ -792,15 +794,41 @@ run("reacciones y stickers", () => {
     });
     await new Promise((r) => setTimeout(r, 600));
 
-    const { data } = await j<{ data: { providerMessageId: string | null; reacciones: { emoji: string; cuantas: number }[] }[] }>(
-      await call(`/v1/lines/${LINE}/chats/${enc(CHAT_R)}/messages?limit=10`));
-    const m = data.find((x) => x.providerMessageId === id)!;
-    expect(m.reacciones).toEqual([{ emoji: "👍", cuantas: 1, mia: false }]);
+    expect(await reaccionesDelHilo(id)).toEqual([
+      { emoji: "👍", cuantas: 1, mia: false, de: [{ address: CHAT_R, name: expect.any(String) }] },
+    ]);
   });
 
-  it("un emoji vacío RETIRA la reacción en vez de guardar una vacía", async () => {
-    // Es como lo expresa WhatsApp. Guardar la cadena vacía obligaría a
-    // filtrarla en cada consulta y a pintar un globo sin emoji.
+  /** Las reacciones de un mensaje como las da el hilo. */
+  async function reaccionesDelHilo(id: string) {
+    const { data } = await j<{ data: { providerMessageId: string | null; reacciones: unknown[] }[] }>(
+      await call(`/v1/lines/${LINE}/chats/${enc(CHAT_R)}/messages?limit=10`));
+    return data.find((x) => x.providerMessageId === id)!.reacciones;
+  }
+
+  it("reaccionar desde aquí se ve enseguida, y cambiarla sustituye", async () => {
+    const filas = await dbh.sql`
+      SELECT provider_message_id FROM message
+      WHERE line_id = ${LINE} AND chat_id = ${CHAT_R} ORDER BY timestamp DESC LIMIT 1`;
+    const id = String(filas[0]!["provider_message_id"]);
+    const reaccionar = (emoji: string) => call(
+      `/v1/lines/${LINE}/chats/${enc(CHAT_R)}/messages/${id}/reaction`,
+      { method: "POST", body: JSON.stringify({ emoji }) });
+
+    expect((await reaccionar("❤️")).status).toBe(200);
+    expect(await reaccionesDelHilo(id)).toMatchObject([{ emoji: "👍", mia: false }, { emoji: "❤️", mia: true, de: [] }]);
+    // La misma que ya tiene otra persona: se juntan, no se duplican.
+    expect((await reaccionar("👍")).status).toBe(200);
+    expect(await reaccionesDelHilo(id)).toMatchObject([{ emoji: "👍", cuantas: 2, mia: true }]);
+    // Un emoji compuesto es UNO, por largo que sea; dos no son una reacción.
+    expect((await reaccionar("👩🏽‍❤️‍💋‍👨🏿")).status).toBe(200);
+    expect((await reaccionar("👍👍")).status).toBe(422);
+    expect((await reaccionar("")).status).toBe(200);
+    expect(await reaccionesDelHilo(id)).toMatchObject([{ emoji: "👍", cuantas: 1, mia: false }]);
+  });
+
+  it("un emoji vacío RETIRA la reacción: no queda un globo sin emoji", async () => {
+    // Es como lo expresa WhatsApp.
     const filas = await dbh.sql`
       SELECT provider_message_id FROM message
       WHERE line_id = ${LINE} AND chat_id = ${CHAT_R} ORDER BY timestamp DESC LIMIT 1`;
@@ -812,9 +840,7 @@ run("reacciones y stickers", () => {
     });
     await new Promise((r) => setTimeout(r, 600));
 
-    const quedan = await dbh.sql`
-      SELECT 1 FROM reaction WHERE line_id = ${LINE} AND provider_message_id = ${id}`;
-    expect(quedan).toHaveLength(0);
+    expect(await reaccionesDelHilo(id)).toEqual([]);
   });
 
   it("los stickers vistos se ofrecen agrupados, no repetidos", async () => {
@@ -1810,164 +1836,60 @@ run("organización y limpieza", () => {
     expect(de("FOTO-3")?.senderAvatarUrl).toBeNull();
   });
 
-  it("una edición cifrada cambia el texto del original y no sale como mensaje", async () => {
-    /*
-     * Brenda editó un mensaje en un grupo y salía «Mensaje no compatible»
-     * debajo del original, que seguía con el texto viejo. Se cifra aquí con la
-     * misma receta que usa WhatsApp —comprobada contra 50 ediciones reales—,
-     * con el protobuf escrito a mano: Message{12: ProtocolMessage{2: 14,
-     * 14: Message{1: texto}}}.
-     */
-    const { createCipheriv, hkdfSync } = await import("node:crypto");
+  it("una edición cambia el texto del original y no sale como mensaje", async () => {
+    // Cómo se abre una cifrada es cosa del driver, y se prueba allí.
     const grupo = "120363000000000444@g.us";
     const autora = "172877433311483@lid";
     const id = "EDIT-ORIG-1";
-    const secreto = Buffer.alloc(32, 7);
-
     await container.runtime.publish("message.received", LINE, {
       key: { id, remoteJid: grupo, participant: autora }, kind: "text",
       text: "Buen día equipo", timestamp: Date.now(),
-      raw: { message: {
-        conversation: "Buen día equipo",
-        messageContextInfo: { messageSecret: secreto.toString("base64") },
-      } },
     });
-
-    const campo = (n: number, b: Buffer) => Buffer.concat([Buffer.from([(n << 3) | 2, b.length]), b]);
     const nuevo = "Buen día equipo, estoy en el piso 15";
-    const editado = campo(1, Buffer.from(nuevo));
-    const pm = Buffer.concat([Buffer.from([(2 << 3) | 0, 14]), campo(14, editado)]);
-    const plano = campo(12, pm);
-    const info = Buffer.concat([Buffer.from(id), Buffer.from(autora), Buffer.from(autora),
-      Buffer.from("Message Edit")]);
-    const clave = Buffer.from(hkdfSync("sha256", secreto, Buffer.alloc(0), info, 32));
-    const iv = Buffer.alloc(12, 3);
-    const c = createCipheriv("aes-256-gcm", clave, iv);
-    const cuerpo = Buffer.concat([c.update(plano), c.final(), c.getAuthTag()]);
-
-    const vivos: Record<string, unknown>[] = [];
-    container.runtime.onEvent((e) => {
-      if (e.event === "message.updated") vivos.push(e.data as Record<string, unknown>);
-    });
     await container.runtime.publish("message.updated", LINE, {
       key: { id, remoteJid: grupo, participant: autora, fromMe: false },
-      author: autora, timestamp: Date.now(),
-      cifrado: { encPayload: cuerpo.toString("base64"), encIv: iv.toString("base64"), tipo: "MESSAGE_EDIT" },
+      text: nuevo, by: { address: autora, fromMe: false }, at: Date.now(),
     });
 
-    const m = await esperarValor(async () => {
-      const { data } = await j<{ data: { providerMessageId: string | null; body: string | null;
-        editedAt: string | null; kind: string }[] }>(
-        await call(`/v1/lines/${LINE}/chats/${enc(grupo)}/messages?limit=10`));
-      const o = data.find((x) => x.providerMessageId === id);
-      return o?.editedAt ? { o, data } : null;
-    }, "la edición se aplicó");
-    expect(m.o.body).toBe(nuevo);
-    expect(m.data.filter((x) => x.kind === "unknown")).toHaveLength(0);
-    expect(m.data).toHaveLength(1);
-    // Lo que sale en vivo ya trae el texto, y nada cifrado.
-    const vivo = vivos.find((v) => (v["key"] as { id?: string })?.id === id);
-    expect(vivo?.["text"]).toBe(nuevo);
-    expect(vivo?.["cifrado"]).toBeUndefined();
+    const { data } = await j<{ data: { providerMessageId: string | null; body: string | null; editedAt: string | null }[] }>(
+      await call(`/v1/lines/${LINE}/chats/${enc(grupo)}/messages?limit=10`));
+    expect(data).toMatchObject([{ providerMessageId: id, body: nuevo, editedAt: expect.any(String) }]);
   });
 
-  it("los votos de una encuesta se cuentan, y no aparecen como mensajes", async () => {
-    /*
-     * El camino completo y con cifrado REAL, que es la única forma de probar
-     * esto: la clave se deriva de la encuesta, de quién la creó y de quién
-     * vota, y equivocarse en cualquiera de los tres no da un error —da un voto
-     * que no abre—. Un doble no habría detectado nada.
-     *
-     * El motor lee el secreto de la base, donde los bytes ya son una cadena en
-     * base64. Esa relectura es donde estaba el fallo que costó 143 votos
-     * reales, y por eso la prueba pasa por ahí y no por memoria.
-     */
-    const { createHash, createCipheriv, createHmac } = await import("node:crypto");
-
+  it("los votos de una encuesta se cuentan con quién votó qué, y no aparecen como mensajes", async () => {
+    // Lo mismo: abrir el voto es del driver. Aquí llega ya con la huella de
+    // cada opción, que es lo que dice WhatsApp.
+    const { createHash } = await import("node:crypto");
     const chat = "51901000020@s.whatsapp.net";
-    const pollId = "ENCUESTA-INT";
-    const autor = chat;
     const votante = "51901000021@s.whatsapp.net";
-    const secreto = Buffer.alloc(32, 11);
     const opciones = ["Martes 20", "Martes 27"];
-
-    await call(`/v1/sandbox/lines/${LINE}/inbound`, {
-      method: "POST", body: JSON.stringify({ from: "51901000020", text: "va encuesta" }),
-    });
-    await esperarChat(chat);
-
-    await container.runtime.publish("message.received", LINE, {
-      key: { id: pollId, remoteJid: chat, participant: autor },
-      kind: "poll", text: null, timestamp: Date.now(),
-      raw: {
-        message: {
-          pollCreationMessageV3: {
-            name: "¿Qué día?",
-            options: opciones.map((o) => ({ optionName: o })),
-            selectableOptionsCount: 1,
-          },
-          // Como queda en la base al releerlo: una cadena, no bytes.
-          messageContextInfo: { messageSecret: secreto.toString("base64") },
-        },
-      },
-    });
-    await esperar(async () => {
-      const { data } = await j<{ data: { providerMessageId: string | null }[] }>(
-        await call(`/v1/lines/${LINE}/chats/${enc(chat)}/messages?limit=20`));
-      return data.some((m) => m.providerMessageId === pollId);
-    }, "la encuesta se guardó");
-
-    const cifrar = (opcion: string, quien: string): { encPayload: string; encIv: string } => {
-      const firma = Buffer.concat([
-        Buffer.from(pollId), Buffer.from(autor), Buffer.from(quien),
-        Buffer.from("Poll Vote"), Buffer.from([1]),
-      ]);
-      const key0 = createHmac("sha256", Buffer.alloc(32)).update(secreto).digest();
-      const clave = createHmac("sha256", key0).update(firma).digest();
-      /*
-       * `PollVoteMessage` a mano: campo 1, `repeated bytes selectedOptions`.
-       * Escrito aquí y no con el codificador de Baileys para que la prueba no
-       * dependa del transporte —esta app no lo conoce— y para que compruebe el
-       * formato de verdad en vez de comprobar que una librería se entiende
-       * consigo misma.
-       */
-      const hash = createHash("sha256").update(opcion).digest();
-      const payload = Buffer.concat([Buffer.from([0x0a, hash.length]), hash]);
-      const iv = Buffer.alloc(12, 5);
-      const c = createCipheriv("aes-256-gcm", clave, iv);
-      c.setAAD(Buffer.from(`${pollId}\u0000${quien}`));
-      const cuerpo = Buffer.concat([c.update(payload), c.final(), c.getAuthTag()]);
-      return { encPayload: cuerpo.toString("base64"), encIv: iv.toString("base64") };
-    };
-
+    const { data: { id: pollId } } = await j<{ data: { id: string } }>(
+      await call(`/v1/sandbox/lines/${LINE}/inbound`, {
+        method: "POST",
+        body: JSON.stringify({ from: "51901000020", text: "¿Qué día?", poll: { options: opciones } }),
+      }));
     await container.runtime.publish("poll.vote", LINE, {
-      poll: { id: pollId, author: autor }, voter: votante,
-      vote: cifrar("Martes 27", votante), at: Date.now(),
+      key: { id: pollId, remoteJid: chat }, poll: { id: pollId }, voter: votante, fromMe: false,
+      huellas: [createHash("sha256").update("Martes 27").digest("hex")], at: Date.now(),
     });
+    const votar = (options: string[]) => call(
+      `/v1/lines/${LINE}/chats/${enc(chat)}/messages/${pollId}/vote`,
+      { method: "POST", body: JSON.stringify({ options }) });
+    expect((await votar(["Martes 27"])).status).toBe(200);
+    expect((await votar(["Martes 20"])).status).toBe(200);
 
-    const encuesta = await esperarValor(async () => {
-      const { data } = await j<{
-        data: {
-          providerMessageId: string | null;
-          poll: {
-            question: string; totalVotes: number;
-            options: { name: string; votes: number }[];
-          } | null;
-        }[];
-      }>(await call(`/v1/lines/${LINE}/chats/${enc(chat)}/messages?limit=20`));
-      const m = data.find((x) => x.providerMessageId === pollId);
-      return m?.poll && m.poll.totalVotes > 0 ? m.poll : null;
-    }, "el voto se contó");
-
-    expect(encuesta.question).toBe("¿Qué día?");
-    expect(encuesta.totalVotes).toBe(1);
-    expect(encuesta.options.find((o) => o.name === "Martes 27")?.votes).toBe(1);
-    expect(encuesta.options.find((o) => o.name === "Martes 20")?.votes).toBe(0);
-
-    // Y el voto NO está en el hilo: es lo que llenaba la conversación.
-    const { data: hilo } = await j<{ data: { kind: string }[] }>(
+    const { data } = await j<{ data: { providerMessageId: string | null; body: string | null; poll: unknown }[] }>(
       await call(`/v1/lines/${LINE}/chats/${enc(chat)}/messages?limit=20`));
-    expect(hilo.filter((m) => m.kind === "unknown")).toHaveLength(0);
+    expect(data).toMatchObject([{
+      providerMessageId: pollId, body: "¿Qué día?",
+      poll: {
+        question: "¿Qué día?", allowMultiple: false, totalVotes: 2,
+        options: [
+          { name: "Martes 20", votes: 1, mine: true, voters: [] },
+          { name: "Martes 27", votes: 1, mine: false, voters: [{ address: votante }] },
+        ],
+      },
+    }]);
   });
 
   it("una respuesta llega con su cita RESUELTA: quién y qué decía", async () => {

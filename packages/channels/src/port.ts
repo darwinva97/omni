@@ -20,18 +20,102 @@ export type LineStatus =
   | { state: "connected"; self: Address; pushName?: string }
   | { state: "logged-out"; reason: string };
 
+/** Una clave de sesión que cambió. `value` nulo la borra. */
+export interface CredentialChange {
+  readonly type: string;
+  readonly id: string;
+  readonly value: Uint8Array | null;
+}
+
+/**
+ * Credenciales guardadas clave a clave.
+ *
+ * Para un driver cuya sesión es grande y cambia a trocitos: la de WhatsApp son
+ * unos megas y cada mensaje toca una o dos claves. Con esto se escribe lo que
+ * cambia y nada más. Quien tenga una credencial pequeña usa `saveCredentials`
+ * y no necesita saber que esto existe.
+ */
+export interface CredentialKeys {
+  /** Las guardadas en un enlace anterior. */
+  readonly saved: readonly CredentialChange[];
+  /** Guarda todo o nada. `credentials` nulo = esa parte no ha cambiado. */
+  save(changes: {
+    readonly credentials: Uint8Array | null;
+    readonly keys: readonly CredentialChange[];
+  }): Promise<void>;
+}
+
+/** Qué mensaje guardado se busca. */
+export interface StoredMessageRef {
+  /** El identificador que le puso la red. */
+  readonly id: string;
+  /** La conversación en la que tiene que estar. */
+  readonly chat: string;
+  /** Si tiene que ser nuestro, o de otro. Sin decirlo, cualquiera de los dos. */
+  readonly fromMe?: boolean;
+}
+
+/**
+ * Cómo están de verdad las reacciones, los votos y el estado de un mensaje.
+ *
+ * No es un aviso de algo que acaba de pasar: es la foto completa que da la red
+ * al sincronizar el historial. Sirve para corregir lo que se perdió mientras la
+ * línea no estaba.
+ */
+export interface MessageSnapshot {
+  readonly id: string;
+  readonly chat: string;
+  readonly reactions?: readonly {
+    readonly reactor: string; readonly reactorAlt?: string; readonly fromMe: boolean;
+    readonly emoji: string; readonly at: number;
+  }[];
+  readonly votes?: readonly {
+    readonly voter: string; readonly voterAlt?: string; readonly fromMe: boolean;
+    readonly huellas: readonly string[]; readonly at: number;
+  }[];
+}
+
 export interface ConnectRequest {
   readonly lineId: LineId;
   /** Credenciales persistidas de un enlace anterior. Ausentes en el primer enlace. */
   readonly credentials: Uint8Array | null;
   /** Se llama cada vez que el driver produce credenciales nuevas; debe persistirlas. */
   readonly saveCredentials: (blob: Uint8Array) => Promise<void>;
+  /** Alternativa a `saveCredentials` para guardar solo lo que cambia. */
+  readonly credentialKeys?: CredentialKeys;
+  /**
+   * Un mensaje ya guardado, tal como lo dio el transporte, o `null`.
+   *
+   * El driver no tiene los mensajes, y a veces le hacen falta: para abrir un
+   * voto o una reacción cifrados con el secreto del original, y para volver a
+   * mandar uno nuestro a un dispositivo que no lo pudo descifrar.
+   */
+  readonly loadMessage?: (ref: StoredMessageRef) => Promise<unknown | null>;
+  /** Recibe la foto completa de mensajes viejos. Ver `MessageSnapshot`. */
+  readonly reconcile?: (snapshots: readonly MessageSnapshot[]) => Promise<void>;
   /** Configuración propia del driver (proxy, token de Cloud API, servidor SMTP…). */
   readonly config: Readonly<Record<string, unknown>>;
 }
 
 export interface ConnectResult {
   readonly status: LineStatus;
+}
+
+/**
+ * A qué mensaje se refiere una acción: una reacción, una cita, un «leído».
+ *
+ * El identificador solo no basta. WhatsApp nombra un mensaje también por si es
+ * nuestro y, en un grupo, por quién lo escribió: sin eso la acción sale, nadie
+ * se queja, y en los demás teléfonos no pasa nada.
+ */
+export interface MessageTarget {
+  /** El identificador que le puso la red. */
+  readonly id: string;
+  readonly fromMe: boolean;
+  /** Quién lo escribió, si no fuimos nosotros. */
+  readonly author?: string;
+  /** El nodo original, si se conserva. Trae su clave exacta y su contenido. */
+  readonly raw?: unknown;
 }
 
 /** Orden de envío ya validada y resuelta: el driver no vuelve a validar. */
@@ -44,6 +128,8 @@ export interface OutboundCommand {
   readonly input: SendMessageInput;
   /** Bytes ya resueltos cuando el contenido es un medio; el driver no descarga nada. */
   readonly media?: { readonly bytes: Uint8Array; readonly mimeType: string; readonly fileName?: string };
+  /** El mensaje al que responde, resuelto, cuando `input.replyTo` apunta a uno que tenemos. */
+  readonly quoted?: MessageTarget;
 }
 
 export interface SendReceipt {
@@ -59,28 +145,28 @@ export type Unsubscribe = () => void;
 /** Operaciones opcionales. Cada una está ligada a la capacidad que la habilita. */
 export interface ChannelDriverOptional {
   /**
-   * Guarda YA lo que el driver tenga pendiente de persistir —credenciales,
-   * sobre todo— sin cerrar las líneas. Se llama al apagar el proceso: las
-   * líneas no se desconectan (no hay que avisar a nadie de nada), pero lo que
-   * estaba esperando su turno para guardarse no puede perderse.
+   * Deja de recibir y guarda YA lo que quede a medias: mensajes por ingerir y
+   * credenciales. Se llama al apagar el proceso, antes de cerrar la base. No es
+   * una desconexión —la línea vuelve sola al arrancar— y no se avisa a nadie.
    */
   flush?(): Promise<void>;
   editMessage?(lineId: LineId, chat: Address, providerMessageId: string, text: string): Promise<void>;
   deleteMessage?(lineId: LineId, chat: Address, providerMessageId: string): Promise<void>;
-  react?(lineId: LineId, chat: Address, providerMessageId: string, emoji: string): Promise<void>;
+  /** Pone NUESTRA reacción a un mensaje. Un emoji vacío la retira. */
+  react?(lineId: LineId, chat: Address, target: MessageTarget, emoji: string): Promise<void>;
   /**
    * Vota en una encuesta. `selected` es el voto ENTERO, no lo que cambia: un
    * voto sustituye al anterior, y una lista vacía lo retira.
    *
-   * `poll.raw` es el nodo original tal como lo guardó el motor. Hace falta
-   * porque en WhatsApp el voto va cifrado con un secreto que solo está ahí; qué
-   * sacar de él es cosa del driver, que es quien conoce el protocolo.
+   * `poll.raw` hace falta: en WhatsApp el voto va cifrado con un secreto que
+   * solo está en el nodo original. Qué sacar de él es cosa del driver, que es
+   * quien conoce el protocolo.
    */
   votePoll?(
-    lineId: LineId, chat: Address, poll: { messageId: string; raw: unknown },
-    selected: readonly string[],
+    lineId: LineId, chat: Address, poll: MessageTarget, selected: readonly string[],
   ): Promise<void>;
-  markRead?(lineId: LineId, chat: Address, providerMessageIds: readonly string[]): Promise<void>;
+  /** Manda el «leído» de esos mensajes. En un grupo le llega a quien escribió cada uno. */
+  markRead?(lineId: LineId, chat: Address, targets: readonly MessageTarget[]): Promise<void>;
   setPresence?(lineId: LineId, chat: Address, presence: "composing" | "recording" | "paused"): Promise<void>;
   /**
    * Ponerse en línea un rato y seguir la presencia de una conversación.

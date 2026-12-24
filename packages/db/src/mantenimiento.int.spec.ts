@@ -1,7 +1,11 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
-import { createDatabase, migrate, orgTable, lineTable, webhookEndpointTable, webhookDeliveryTable, messageTable, type DbHandle } from "@omni/db";
 import { eq } from "drizzle-orm";
-import { runMaintenance } from "./maintenance.js";
+import { createDatabase, type DbHandle } from "./client.js";
+import { migrate } from "./migrate.js";
+import { runMaintenance } from "./mantenimiento.js";
+import {
+  lineTable, messageTable, orgTable, webhookDeliveryTable, webhookEndpointTable,
+} from "./schema/index.js";
 
 const URL_DB = process.env["OMNI_TEST_DATABASE_URL"];
 const run = URL_DB ? describe : describe.skip;

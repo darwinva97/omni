@@ -18,9 +18,10 @@
  * reiniciar y que WhatsApp tiene que volver a negociar.
  *
  * Aquí hay como mucho UN guardado en curso y, como mucho, otro pendiente. El
- * pendiente no lleva datos: se serializa en el momento de guardar, así que
- * siempre es la foto más reciente y cien avisos seguidos acaban en una sola
- * escritura.
+ * pendiente no lleva datos: se recogen en el momento de guardar, así que
+ * siempre son los más recientes y cien avisos seguidos acaban en una sola
+ * escritura. Desde que se guarda clave a clave (`auth-store.ts`) esa escritura
+ * lleva además solo lo que cambió.
  */
 export class GuardadoAgrupado {
   readonly #guardar: () => Promise<void>;
@@ -40,6 +41,11 @@ export class GuardadoAgrupado {
     this.#guardar = guardar;
     this.#esperaMs = esperaMs;
     this.#alFallar = alFallar;
+  }
+
+  /** Si queda algo por guardar, o se está guardando ahora. */
+  get pendiente(): boolean {
+    return this.#sucio || this.#enCurso !== null;
   }
 
   /** Hay un cambio sin guardar. Barato: se puede llamar en cada toque. */

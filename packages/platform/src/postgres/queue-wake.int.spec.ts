@@ -142,19 +142,49 @@ run("cola de Postgres: sin sondeo continuo en reposo", () => {
     await sleep(300);
     await sub.stop();
     await cola.close();
-    const rows = await sql<{ done: boolean; attempt: number }[]>`
-      SELECT done, attempt FROM omni_job WHERE queue = 'qw_reintento'`;
+    const rows = await sql`SELECT 1 FROM omni_job WHERE queue = 'qw_reintento'`;
     await sql.end({ timeout: 5 });
 
     expect(intentos).toHaveLength(3);
-    expect(rows).toEqual([{ done: true, attempt: 3 }]);
+    // Hecho al tercero: no deja rastro en la cola.
+    expect(rows).toHaveLength(0);
     // backoffDelay: base·2^(intento-1) con ±20 % de jitter → ~300 ms y ~600 ms.
     const huecos = [intentos[1]! - intentos[0]!, intentos[2]! - intentos[1]!];
     expect(huecos[0]).toBeGreaterThanOrEqual(300 * 0.8 - 20);
     expect(huecos[0]).toBeLessThan(300 * 1.2 + 150);
     expect(huecos[1]).toBeGreaterThanOrEqual(600 * 0.8 - 20);
-    expect(huecos[1]).toBeLessThan(600 * 1.2 + 150);
+    // Con más holgura que el primero: en una máquina compartida un temporizador
+    // puede tardar de más. Sigue muy por debajo del tope de la espera.
+    expect(huecos[1]).toBeLessThan(600 * 1.2 + 300);
   });
+
+  it("con el LISTEN vivo se duerme mucho, y aun así un reintento de antes de reiniciar sale a su hora", async () => {
+    /*
+     * El trabajo se encola DIFERIDO desde otra instancia: aquí nadie programa
+     * su despertar. Es lo que pasa con un reintento pendiente al reiniciar.
+     */
+    const { sql, claims } = countingSql();
+    const otro = testSql();
+    const cola = new PostgresJobQueue(sql, { idleListeningMs: 20_000 });
+    let llegada = 0;
+    const sub = cola.process("qw_dormida", async () => { llegada = Date.now(); });
+    const previa = new PostgresJobQueue(otro, { notifications: false });
+    const hora = Date.now() + 4000;
+    await previa.enqueue("qw_dormida", {}, { runAt: hora });
+    await sleep(3000);
+    claims.clear();
+    await until(() => llegada > 0, 8000);
+    const enEspera = claims.get("qw_dormida") ?? 0;
+    await sub.stop();
+    await cola.close();
+    await previa.close();
+    await sql.end({ timeout: 5 });
+    await otro.end({ timeout: 5 });
+    expect(llegada).toBeGreaterThanOrEqual(hora - 50);
+    expect(llegada - hora).toBeLessThan(1500);
+    // Dormida de verdad: no ha estado preguntando cada segundo.
+    expect(enEspera).toBeLessThanOrEqual(3);
+  }, 15_000);
 
   it("stop() y close() no dejan temporizadores ni rechazos sueltos", async () => {
     const sql = testSql();

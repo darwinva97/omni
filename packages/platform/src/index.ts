@@ -8,4 +8,4 @@ export { runJobQueueContract, runKvContract } from "./contract/queue-suite.js";
 export { PostgresJobQueue, type PostgresJobQueueOptions } from "./postgres/queue.js";
 export { PostgresKv } from "./postgres/kv.js";
 export { PostgresBus } from "./postgres/bus.js";
-export { ensurePlatformSchema, PLATFORM_DDL } from "./postgres/ddl.js";
+export { ensurePlatformSchema, limpiarPlataforma, PLATFORM_DDL } from "./postgres/ddl.js";

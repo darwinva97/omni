@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import type { WASocket } from "baileys";
+import type { GroupMetadata, WAMessageKey, WASocket } from "baileys";
 
 /**
  * Socket de Baileys falso.
@@ -26,7 +26,14 @@ export interface FakeSocketControl {
   /** Lo que salió por `relayMessage`, ya como mensaje del protocolo. */
   readonly relayed: { jid: string; message: unknown; options?: unknown }[];
   readonly presence: { presence: string; jid: string }[];
-  readonly read: string[][];
+  /** Las claves ENTERAS de cada «leído»: sin el participante, en un grupo no le llega a nadie. */
+  readonly read: WAMessageKey[][];
+  /** Cambia los datos del grupo que se devuelven: por LID, de avisos, sus miembros... */
+  grupo: Partial<GroupMetadata>;
+  /** Cuántas veces se han pedido los datos de un grupo: cada una es un viaje a WhatsApp. */
+  consultasDeGrupo: number;
+  /** El mapa LID → teléfono que guarda la sesión. */
+  readonly parejas: Map<string, string>;
   readonly groupUpdates: { jid: string; subject?: string; description?: string }[];
   readonly groupLeaves: string[];
   readonly modificaciones: { jid: string; mod: Record<string, unknown> }[];
@@ -36,7 +43,6 @@ export interface FakeSocketControl {
   readonly efimeros: { jid: string; segundos: number }[];
   readonly newsletterSeguidos: string[];
   readonly newsletterDejados: string[];
-  nextMessageId: string;
   /** Si se define, `sendMessage` lanza este error. */
   failWith: Error | null;
 }
@@ -53,6 +59,9 @@ export function createFakeSocket(
     relayed: [],
     presence: [],
     read: [],
+    grupo: {},
+    consultasDeGrupo: 0,
+    parejas: new Map(),
     groupUpdates: [],
     groupLeaves: [],
     modificaciones: [],
@@ -62,7 +71,6 @@ export function createFakeSocket(
     efimeros: [],
     newsletterSeguidos: [],
     newsletterDejados: [],
-    nextMessageId: "FAKE-0001",
     failWith: null,
     socket: null as unknown as WASocket,
     emitConnection: (update) => ev.emit("connection.update", update),
@@ -87,12 +95,11 @@ export function createFakeSocket(
     sendNode: async (nodo: { tag: string; attrs: Record<string, string>; content?: unknown }) => {
       control.nodos.push(nodo);
     },
-    sendMessage: async (jid: string, content: unknown, options?: unknown) => {
+    sendMessage: async (jid: string, content: unknown, options?: { messageId?: string }) => {
       if (control.failWith) throw control.failWith;
       control.sent.push({ jid, content, options });
-      const id = control.nextMessageId === "FAKE-0001"
-        ? `FAKE-${String(++contador).padStart(4, "0")}`
-        : control.nextMessageId;
+      // Como el de verdad: el identificador que le dan es el que usa.
+      const id = options?.messageId ?? `FAKE-${String(++contador).padStart(4, "0")}`;
       // Se devuelve también el `message`: es lo que hay que conservar para
       // poder servir un reintento, y sin él la prueba no vería ese camino.
       return {
@@ -109,19 +116,28 @@ export function createFakeSocket(
     sendPresenceUpdate: async (presence: string, jid: string) => {
       control.presence.push({ presence, jid });
     },
-    readMessages: async (keys: { id: string }[]) => {
-      control.read.push(keys.map((k) => k.id));
+    readMessages: async (keys: WAMessageKey[]) => { control.read.push(keys); },
+    signalRepository: {
+      lidMapping: {
+        getPNForLID: async (lid: string) => control.parejas.get(lid) ?? null,
+        getLIDForPN: async (pn: string) =>
+          [...control.parejas].find(([, telefono]) => telefono === pn)?.[0] ?? null,
+      },
     },
     onWhatsApp: async (numero: string) =>
       numero.startsWith("5199") ? [{ exists: true, jid: `${numero}@s.whatsapp.net` }] : [],
-    groupMetadata: async (jid: string) => ({
-      id: jid, subject: "Grupo falso", owner: "51999888777@s.whatsapp.net",
-      creation: 1_700_000_000,
-      participants: [
-        { id: "51999888777@s.whatsapp.net", admin: "superadmin" },
-        { id: "51988777666@s.whatsapp.net", admin: null },
-      ],
-    }),
+    groupMetadata: async (jid: string) => {
+      control.consultasDeGrupo++;
+      return {
+        id: jid, subject: "Grupo falso", owner: "51999888777@s.whatsapp.net",
+        creation: 1_700_000_000,
+        participants: [
+          { id: "51999888777@s.whatsapp.net", admin: "superadmin" },
+          { id: "51988777666@s.whatsapp.net", admin: null },
+        ],
+        ...control.grupo,
+      };
+    },
     groupFetchAllParticipating: async () => ({
       "120@g.us": {
         id: "120@g.us", subject: "Uno", participants: [{ id: "51999888777@s.whatsapp.net", admin: null }],

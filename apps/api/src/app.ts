@@ -1,14 +1,14 @@
 import { OpenAPIHono, createRoute, z } from "@hono/zod-openapi";
 import {
-  OmniError, SendMessageInput, capabilities, conNombres, contactosDe, nombreVisible, parseAddress,
+  OmniError, SendMessageInput, capabilities, conNombres, contactosDe, esUnEmoji, nombreVisible, parseAddress,
   tokensDeMencion,
 } from "@omni/shared";
 import {
   authorize, chatScopeOf, filterChats, filterLines, route as routeOf, type Principal,
 } from "@omni/core";
 import { ocultaEnlace } from "./alcance.js";
-import { apiKeyTable, chatTable, contactTable, conversationTable, identityMapTable, labelAssignmentTable, lineTable, messageTable, contactosDeLinea, fichasDe, fotosDe, nombresDe, nombresDeMenciones, pollTable, pollVoteTable, reactionTable, webhookDeliveryTable, webhookEndpointTable } from "@omni/db";
-import { and, asc, desc, eq, gt, gte, inArray, isNull, lt, lte, ne, sql } from "drizzle-orm";
+import { apiKeyTable, chatTable, contactTable, conversationTable, identityMapTable, labelAssignmentTable, lineTable, messageTable, contactosDeLinea, encuestasDe, fichasDe, fotosDe, nombresDe, nombresDeMenciones, reaccionesDe, webhookDeliveryTable, webhookEndpointTable } from "@omni/db";
+import { and, asc, desc, eq, gt, gte, inArray, isNull, lt, lte, ne, notInArray, sql } from "drizzle-orm";
 import type { LineStatus } from "@omni/channels";
 import { citadoDe, detallesDeMedio } from "@omni/channels";
 import type { LineId } from "@omni/shared";
@@ -96,6 +96,9 @@ const ContactoSchema = z.object({
   vcard: z.string().nullable(),
 }).openapi("ContactoCompartido");
 
+/** Una persona a la que atribuir una reacción o un voto, con su nombre ya resuelto. */
+const QuienSchema = z.object({ address: z.string(), name: z.string() });
+
 const MensajeSchema = z.object({
   id: z.string(),
   providerMessageId: z.string().nullable(),
@@ -146,9 +149,13 @@ const MensajeSchema = z.object({
   failureReason: z.string().nullable().default(null),
   /** Si quien pregunta lo tiene destacado. La estrella es de cada uno, no del chat. */
   starred: z.boolean().default(false),
-  /** Reacciones, agrupadas por emoji. `mia` dice si una es nuestra. */
+  /**
+   * Reacciones, agrupadas por emoji y con la más repetida primero. `mia` dice
+   * si una es nuestra y `de` de quiénes son las demás. Es lo mismo que trae
+   * entero el evento `message.reaction`.
+   */
   reacciones: z.array(z.object({
-    emoji: z.string(), cuantas: z.number(), mia: z.boolean(),
+    emoji: z.string(), cuantas: z.number(), mia: z.boolean(), de: z.array(QuienSchema),
   })).default([]),
   /**
    * Retirado por quien lo escribió.
@@ -220,7 +227,13 @@ const MensajeSchema = z.object({
       votes: z.number(),
       /** Si esta línea votó esa opción. */
       mine: z.boolean(),
+      /** Quiénes la votaron, sin esta línea: el «Ver votos» de WhatsApp. */
+      voters: z.array(QuienSchema),
     })),
+    /** Quien la creó pidió que no se vea quién vota: `voters` va vacío. */
+    anonymous: z.boolean(),
+    /** Cuándo deja de admitir votos, si tiene plazo. */
+    closesAt: z.string().nullable(),
   }).nullable().default(null),
   /**
    * Los contactos compartidos, cuando el mensaje es uno (`kind: contact`).
@@ -326,12 +339,15 @@ interface FilaDeChat {
   conversation?: ReturnType<typeof presentarConversacion> | null;
 }
 
+/** Lo que no es un mensaje aunque se guardara como uno: no se enseña en el hilo. */
+const SIN_BURBUJA = ["reaction", "system"] as const;
+
 /**
  * El último mensaje de cada conversación, en UNA consulta.
  *
- * `DISTINCT ON` con el orden adecuado devuelve una fila por chat sin recorrer
- * la tabla una vez por conversación: con sesenta chats, lo segundo son sesenta
- * viajes a la base para pintar una lista.
+ * Va chat por chat al final del índice y lee una fila de cada uno. Con
+ * `DISTINCT ON` leía TODOS los mensajes de esos chats para quedarse con el
+ * último: abrir la lista costaba más cuanto más se hubiera hablado.
  */
 async function ultimosMensajes(
   container: Container, lineId: string, direcciones: readonly string[],
@@ -348,14 +364,17 @@ async function ultimosMensajes(
     { chat_id: string; kind: string; body: string | null; from_me: boolean;
       retirado: boolean; mentions: string[] | null; tarjeta: unknown }[]
   >`
-    SELECT DISTINCT ON (chat_id)
-      chat_id, kind, body, from_me, deleted_at IS NOT NULL AS retirado, mentions,
-      -- La tarjeta solo de un contacto: es lo que dice a quién se compartió.
-      -- Y de una llamada, en qué quedó: «perdida» es lo que se busca en la lista.
-      CASE WHEN kind IN ('contact', 'call') THEN raw END AS tarjeta
-    FROM message
-    WHERE line_id = ${lineId} AND chat_id = ANY(${direcciones as string[]})
-    ORDER BY chat_id, timestamp DESC`;
+    SELECT c.chat_id, m.*
+    FROM unnest(${direcciones as string[]}::text[]) AS c(chat_id)
+    CROSS JOIN LATERAL (
+      SELECT kind, body, from_me, deleted_at IS NOT NULL AS retirado, mentions,
+        -- La tarjeta solo de un contacto: es lo que dice a quién se compartió.
+        -- Y de una llamada, en qué quedó: «perdida» es lo que se busca en la lista.
+        CASE WHEN kind IN ('contact', 'call') THEN raw END AS tarjeta
+      FROM message
+      WHERE line_id = ${lineId} AND chat_id = c.chat_id AND kind <> ALL(${[...SIN_BURBUJA]}::text[])
+      ORDER BY "timestamp" DESC, id DESC LIMIT 1
+    ) m`;
 
   const nombres: Record<string, string> = {
     image: "Foto", video: "Vídeo", audio: "Audio", sticker: "Sticker",
@@ -1312,7 +1331,10 @@ export function createApp(container: Container, opts: AppOptions = {}): OpenAPIH
       const chat = parseAddress(decodeURIComponent(chatId));
       await authorize(principal, routeOf("message.list"), { lineId, chat });
 
-      const conds = [eq(messageTable.lineId, lineId), eq(messageTable.chatId, chat.value)];
+      const conds = [
+        eq(messageTable.lineId, lineId), eq(messageTable.chatId, chat.value),
+        notInArray(messageTable.kind, [...SIN_BURBUJA]),
+      ];
       let rows: (typeof messageTable.$inferSelect)[];
       if (around) {
         // Una ventana centrada: lo de antes, de más nuevo a más viejo, y lo de
@@ -1429,90 +1451,16 @@ export function createApp(container: Container, opts: AppOptions = {}): OpenAPIH
        * guardada en la base es una imagen rota semanas después.
        */
       /*
-       * Las reacciones de todos los mensajes, en UNA consulta.
-       *
-       * Una por mensaje serían cien viajes a la base para pintar cien
-       * burbujas, y las reacciones son pocas: casi todas las filas no tienen.
+       * Lo que cuelga de los mensajes de la página, sin ir uno por uno. Lo
+       * cuenta el mismo código que el evento en vivo: así recargar no cambia
+       * lo que se estaba viendo.
        */
-      const ids = rows.map((r) => r.providerMessageId).filter((x): x is string => x !== null);
-      const porMensaje = new Map<string, { emoji: string; cuantas: number; mia: boolean }[]>();
-      if (ids.length > 0) {
-        const filas = await container.dbh.db
-          .select()
-          .from(reactionTable)
-          .where(and(
-            eq(reactionTable.lineId, lineId),
-            inArray(reactionTable.providerMessageId, ids),
-          ));
-        for (const f of filas) {
-          const lista = porMensaje.get(f.providerMessageId) ?? [];
-          const previa = lista.find((x) => x.emoji === f.emoji);
-          if (previa) {
-            previa.cuantas++;
-            previa.mia = previa.mia || f.reactor === "yo";
-          } else {
-            lista.push({ emoji: f.emoji, cuantas: 1, mia: f.reactor === "yo" });
-          }
-          porMensaje.set(f.providerMessageId, lista);
-        }
-      }
-
-      /*
-       * Las encuestas de la página, con sus votos, en DOS consultas.
-       *
-       * Una por encuesta sería un viaje por burbuja, y en un grupo donde se
-       * vota mucho eso es lo que convierte una conversación en una espera.
-       */
-      /*
-       * Nuestra propia dirección, para saber qué votamos nosotros.
-       *
-       * Sale de la línea y no de la sesión: lo que marca una opción como
-       * «mía» es el número de WhatsApp que votó, no quién mira el panel.
-       */
-      const [linea] = await container.dbh.db
-        .select({ address: lineTable.address })
-        .from(lineTable).where(eq(lineTable.id, lineId)).limit(1);
-      const propia = linea?.address ?? null;
-
-      const encuestas = new Map<string, {
-        question: string; allowMultiple: boolean; totalVotes: number;
-        options: { name: string; votes: number; mine: boolean }[];
-      }>();
-      const idsDeEncuesta = rows.filter((r) => r.kind === "poll")
-        .map((r) => r.providerMessageId).filter((x): x is string => x !== null);
-      if (idsDeEncuesta.length > 0) {
-        const cabeceras = await container.dbh.db
-          .select()
-          .from(pollTable)
-          .where(and(
-            eq(pollTable.lineId, lineId),
-            inArray(pollTable.providerMessageId, idsDeEncuesta),
-          ));
-        const votos = cabeceras.length > 0
-          ? await container.dbh.db
-              .select()
-              .from(pollVoteTable)
-              .where(inArray(pollVoteTable.pollId, cabeceras.map((c) => c.id)))
-          : [];
-
-        for (const cab of cabeceras) {
-          const mios = votos.filter((v) => v.pollId === cab.id);
-          const cuenta = cab.options.map((name, i) => ({
-            name,
-            votes: mios.filter((v) => v.selected.includes(i)).length,
-            // «Mío» es el voto de ESTA línea, que en un grupo es uno más.
-            mine: mios.some((v) => v.voter === propia && v.selected.includes(i)),
-          }));
-          encuestas.set(cab.providerMessageId, {
-            question: cab.question,
-            allowMultiple: cab.allowMultiple,
-            // Quien ha votado, no la suma de marcas: en una de opción
-            // múltiple, una persona que marca tres no son tres votantes.
-            totalVotes: mios.filter((v) => v.selected.length > 0).length,
-            options: cuenta,
-          });
-        }
-      }
+      const conId = rows.filter((r) => r.providerMessageId !== null);
+      const [reacciones, encuestas] = await Promise.all([
+        reaccionesDe(container.dbh.db, lineId, conId.map((r) => r.providerMessageId!)),
+        encuestasDe(container.dbh.db, lineId,
+          conId.filter((r) => r.kind === "poll").map((r) => r.providerMessageId!)),
+      ]);
 
       // Los que tiene destacados QUIEN pregunta: la estrella es de cada uno.
       const destacado = await destacadosDe(container.dbh.db, principal, lineId, rows);
@@ -1557,12 +1505,12 @@ export function createApp(container: Container, opts: AppOptions = {}): OpenAPIH
         mediaError: r.mediaKey ? null : (MEDIA_KINDS_API.has(r.kind) ? r.failureReason : null),
         failureReason: r.state === "failed" ? r.failureReason : null,
         starred: destacado(r),
-        reacciones: r.providerMessageId ? porMensaje.get(r.providerMessageId) ?? [] : [],
+        reacciones: reacciones.get(r.providerMessageId ?? "") ?? [],
         deleted: r.deletedAt !== null,
         editedAt: r.editedAt?.toISOString() ?? null,
         replyTo: await citaDe(container, r.replyToId, r.raw as CrudoConCita | null,
           originales, nombres, chat.value, nombresDeTokens),
-        poll: r.providerMessageId ? encuestas.get(r.providerMessageId) ?? null : null,
+        poll: encuestas.get(r.providerMessageId ?? "") ?? null,
         contacts: contactos.get(r.id) ?? [],
         call: r.kind === "call" ? (r.raw as { call?: CallRecord } | null)?.call ?? null : null,
       })));
@@ -1844,6 +1792,7 @@ function registerWebhookRoutes(app: OpenAPIHono<Env>, container: Container): voi
         maxAttempts: input.maxAttempts, timeoutMs: input.timeoutMs,
         filter: input.filter as never,
       });
+      container.olvidarWebhooks();
       // El secreto se devuelve AQUÍ y no vuelve a mostrarse.
       return c.json({ data: { id, url: input.url, events: input.events, lineId: input.lineId,
         enabled: true, hmacEnabled: input.hmacEnabled, secret } }, 201);
@@ -1949,6 +1898,9 @@ function registerSandboxRoutes(app: OpenAPIHono<Env>, container: Container): voi
             "Para simular un mensaje con fichero, o un contacto compartido: con `contact`, " +
             "`text` es su tarjeta vCard (una o varias seguidas).",
           ),
+          poll: z.object({
+            options: z.array(z.string().min(1)).min(2).max(12), allowMultipleAnswers: z.boolean().optional(),
+          }).optional().describe("Para simular una encuesta: `text` es la pregunta."),
         })),
       },
       responses: { 201: json(z.object({ data: z.object({ id: z.string(), chat: z.string() }) }), "creado"), ...errors },
@@ -1962,8 +1914,55 @@ function registerSandboxRoutes(app: OpenAPIHono<Env>, container: Container): voi
         ...(input.chat ? { chat: input.chat } : {}),
         ...(input.pushName ? { pushName: input.pushName } : {}),
         ...(input.kind ? { kind: input.kind } : {}),
+        ...(input.poll ? { poll: input.poll } : {}),
       });
       return c.json({ data: { id: msg.id, chat: msg.chat } }, 201);
+    },
+  );
+
+  const OtroHace = z.object({
+    from: z.string().min(5).describe("Quién lo hace"),
+    chat: z.string().min(5), messageId: z.string().min(1),
+  });
+  app.openapi(
+    createRoute({
+      method: "post", path: "/v1/sandbox/lines/{lineId}/reaction", tags: ["sandbox"],
+      summary: "Fabricar la reacción de otra persona a un mensaje",
+      description: "Como en WhatsApp: poner otra sustituye a la anterior, y vacía la retira.",
+      request: {
+        params: z.object({ lineId: z.string() }),
+        ...body(OtroHace.extend({ emoji: z.string().refine(esUnEmoji, "tiene que ser UN emoji, o vacío") })),
+      },
+      responses: { 200: json(z.object({ data: z.object({ ok: z.boolean() }) }), "hecho"), ...errors },
+    }),
+    async (c) => {
+      const principal = guard(c);
+      const { lineId } = c.req.valid("param");
+      const { from, chat, messageId, emoji } = c.req.valid("json");
+      await authorize(principal, routeOf("line.connect"), { lineId });
+      await container.sandbox!.reactionFrom(lineId as LineId, from, chat, messageId, emoji);
+      return c.json({ data: { ok: true } }, 200);
+    },
+  );
+
+  app.openapi(
+    createRoute({
+      method: "post", path: "/v1/sandbox/lines/{lineId}/vote", tags: ["sandbox"],
+      summary: "Fabricar el voto de otra persona en una encuesta",
+      description: "`options` es el voto entero, por nombre de opción. Una lista vacía lo retira.",
+      request: {
+        params: z.object({ lineId: z.string() }),
+        ...body(OtroHace.extend({ options: z.array(z.string()).max(12) })),
+      },
+      responses: { 200: json(z.object({ data: z.object({ ok: z.boolean() }) }), "hecho"), ...errors },
+    }),
+    async (c) => {
+      const principal = guard(c);
+      const { lineId } = c.req.valid("param");
+      const { from, chat, messageId, options } = c.req.valid("json");
+      await authorize(principal, routeOf("line.connect"), { lineId });
+      await container.sandbox!.voteFrom(lineId as LineId, from, chat, messageId, options);
+      return c.json({ data: { ok: true } }, 200);
     },
   );
 

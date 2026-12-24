@@ -65,7 +65,8 @@ describe("traducción a contenido de Baileys", () => {
     const una = toBaileysContent(cmd({ poll: { question: "¿?", options: ["a", "b", "c"] } }));
     expect(una).toMatchObject({ poll: { selectableCount: 1 } });
     const varias = toBaileysContent(cmd({ poll: { question: "¿?", options: ["a", "b", "c"], allowMultipleAnswers: true } }));
-    expect(varias).toMatchObject({ poll: { selectableCount: 3 } });
+    // Cero, no tres: es como lo manda WhatsApp, y significa «las que quieras».
+    expect(varias).toMatchObject({ poll: { selectableCount: 0 } });
   });
 
   it("botones y listas se rechazan diciendo POR QUÉ", () => {

@@ -2,10 +2,11 @@
 
 import Link from "next/link";
 import { useParams, usePathname } from "next/navigation";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Chat, Linea, Lista } from "@/lib/api";
-import { useEventos } from "@/lib/eventos";
-import { conNombres, cuando, nombresDeContactos, resumen } from "@/lib/formato";
+import { AL_DIA, useEventos } from "@/lib/eventos";
+import { cuando } from "@/lib/formato";
+import { adelanto, aplicarALista, chatDelEvento, esMensaje, ponerListaAlDia } from "@/lib/lista";
 import { describir, usePresencias } from "@/lib/presencia";
 import { buscarEnAgenda, useAgenda } from "@/lib/agenda";
 import { resumenDeBorrador, useBorradores } from "@/lib/borradores";
@@ -35,6 +36,17 @@ import { leerTelefono, pareceTelefono } from "@/lib/telefono";
 import { EscribirANumero } from "@/componentes/escribir-a-numero";
 import { IconoReabrir, IconoResuelta } from "@/componentes/iconos";
 
+/** Si el panel está delante de alguien ahora mismo, y no en una pestaña de fondo. */
+const seMira = (): boolean => document.visibilityState === "visible" && document.hasFocus();
+
+/*
+ * Lo que cuenta para el número de la pestaña: ni lo silenciado, ni lo
+ * archivado, ni los canales. Es lo mismo que decide si suena: si el número
+ * subiera por algo que no avisa, dejaría de significar «tienes que mirar».
+ */
+const cuentaParaAvisar = (c: Chat): boolean =>
+  !silenciado(c.mutedUntil) && !c.archived && c.kind !== "newsletter";
+
 /**
  * La columna de conversaciones.
  *
@@ -59,12 +71,21 @@ export function ListaChats({ linea, iniciales }: { linea: Linea; iniciales: Chat
   const enCanales = ruta.endsWith("/canales");
   const abierto = params.chatId ? decodeURIComponent(params.chatId) : null;
   const borradores = useBorradores(linea.id);
-  // La conversación abierta no tiene pendientes: el contador avisaba de algo
-  // que se tiene delante.
+  /*
+   * La conversación que se tiene delante no tiene pendientes: el contador
+   * avisaría de algo que ya se está leyendo. Con la pestaña detrás sí: nadie lo
+   * ha visto, y al volver se apaga.
+   */
   useEffect(() => {
     if (!abierto) return;
-    setChats((prev) => prev.map((c) =>
-      c.address === abierto && c.unreadCount > 0 ? { ...c, unreadCount: 0 } : c));
+    const vista = (): void => {
+      if (!seMira()) return;
+      setChats((prev) => prev.some((c) => c.address === abierto && c.unreadCount > 0)
+        ? prev.map((c) => (c.address === abierto ? { ...c, unreadCount: 0 } : c)) : prev);
+    };
+    vista();
+    window.addEventListener("focus", vista);
+    return () => { window.removeEventListener("focus", vista); };
   }, [abierto]);
 
   /*
@@ -164,13 +185,6 @@ export function ListaChats({ linea, iniciales }: { linea: Linea; iniciales: Chat
    */
   const { prefs } = usePreferencias();
   useEffect(prepararSonido, []);
-  /*
-   * Lo que cuenta para el número de la pestaña: ni lo silenciado, ni lo
-   * archivado, ni los canales. Es lo mismo que decide si suena: si el número
-   * subiera por algo que no avisa, dejaría de significar «tienes que mirar».
-   */
-  const cuentaParaAvisar = (c: Chat): boolean =>
-    !silenciado(c.mutedUntil) && !c.archived && c.kind !== "newsletter";
   const pendientes = useMemo(
     () => chats.reduce((n, c) => n + (cuentaParaAvisar(c) ? c.unreadCount : 0), 0),
     [chats],
@@ -352,95 +366,54 @@ export function ListaChats({ linea, iniciales }: { linea: Linea; iniciales: Chat
     setChats((prev) => prev.map((x) => (x.address === c.address ? { ...x, conversation: r.conv } : x)));
   };
 
+  /*
+   * Lo último que se sabe, para el manejador del socket: así se engancha una
+   * vez y no con cada mensaje que cambia la lista.
+   */
+  const alMomento = useRef({ chats, abierto, prefs });
+  useEffect(() => { alMomento.current = { chats, abierto, prefs }; }, [chats, abierto, prefs]);
+
+  /*
+   * Lo que pasara mientras no se escuchaba no ha llegado, y no hay forma de
+   * saber qué fue: se pide. Al abrir son los instantes que tarda la página, y
+   * con las últimas basta; tras una caída, todas.
+   *
+   * `mientras` guarda lo que llega entre tanto: la respuesta se leyó de la base
+   * antes, y ponerla encima devolvía los contadores a como estaban.
+   */
+  const mientras = useRef<[string, Record<string, unknown>][] | null>(null);
+  const alDia = useCallback(async (limite: number): Promise<void> => {
+    const cola: [string, Record<string, unknown>][] = [];
+    mientras.current = cola;
+    const r = await fetch(`/api/omni/v1/lines/${linea.id}/chats?limit=${limite}`).catch(() => null);
+    const pedidos = r?.ok ? ((await r.json()) as { data: Chat[] }).data : null;
+    if (mientras.current !== cola) return;
+    mientras.current = null;
+    if (!pedidos) return;
+    const mirando = seMira() ? alMomento.current.abierto : null;
+    setChats((prev) => cola.reduce(
+      (lista, [evento, data]) => aplicarALista(lista, evento, data, mirando),
+      ponerListaAlDia(prev, pedidos, limite),
+    ));
+  }, [linea.id]);
+
   useEffect(() => suscribir(async (evento, data) => {
-    if (!evento.startsWith("message.") && !evento.startsWith("chat.")) return;
-
-    const key = (data["key"] ?? {}) as { remoteJid?: string; fromMe?: boolean };
-    const direccion = (data["chatId"] as string | undefined)
-      ?? key.remoteJid ?? (data["chat"] as string | undefined);
+    if (evento === AL_DIA) { void alDia(data["primera"] ? 20 : 200); return; }
+    mientras.current?.push([evento, data]);
+    const direccion = chatDelEvento(data);
     if (!direccion) return;
-
-    const cuandoISO = new Date(Number(data["timestamp"] ?? Date.now())).toISOString();
-    // Las menciones con el nombre puesto: lo trae el evento, resuelto por el
-    // motor, y es lo que se ve en el adelanto y en el aviso.
-    const crudo = (data["text"] as string | null) ?? null;
-    const tipo = String(data["kind"] ?? "text");
-    // Un contacto, por su nombre: whatsapp-web.js manda la tarjeta entera
-    // como texto, y el adelanto la enseñaba en crudo.
-    const contactos = data["contacts"] as { name: string }[] | undefined;
-    const texto = tipo === "contact"
-      ? (contactos?.length ? `Contacto: ${nombresDeContactos(contactos)}` : null)
-      : crudo
-        ? conNombres(crudo, data["mentionNames"] as Record<string, string> | undefined)
-        : null;
-
-    /*
-     * Lo que cambia en WhatsApp llega por su evento.
-     *
-     * Silenciar desde el teléfono tiene que callar este panel al instante; si
-     * no, el silencio solo valdría donde se pulsó.
-     */
-    if (evento === "chat.updated" || evento === "chat.archived") {
-      const mudo = data["mutedUntil"];
-      const archivado = data["archived"];
-      const pendientesAhi = data["unreadCount"];
-      setChats((prev) => prev.map((x) => x.address !== direccion ? x : {
-        ...x,
-        ...(mudo !== undefined
-          ? { mutedUntil: mudo ? new Date(Number(mudo)).toISOString() : null } : {}),
-        ...(typeof archivado === "boolean" ? { archived: archivado } : {}),
-        // Leído en el teléfono: el contador baja aquí también.
-        ...(typeof pendientesAhi === "number" ? { unreadCount: pendientesAhi } : {}),
-      }));
-      return;
-    }
-
-    if (evento === "chat.read") {
-      setChats((prev) => prev.map((x) =>
-        x.address === direccion ? { ...x, unreadCount: 0 } : x));
-      return;
-    }
-
-    /*
-     * Solo un mensaje DE VERDAD mueve la lista.
-     *
-     * Antes cualquier evento con dirección caía aquí: un acuse de lectura, una
-     * reacción, un cambio de chat. Cada uno subía la conversación arriba con la
-     * hora de ese instante y «Mensaje» de adelanto —el resumen de un mensaje
-     * que no existe—, así que bastaba con que alguien leyera algo para que la
-     * lista se reordenara sola.
-     */
-    if (evento !== "message.received" && evento !== "message.sent") return;
-    if (tipo === "reaction" || tipo === "system") return;
-
-    setChats((prev) => {
-      const i = prev.findIndex((c) => c.address === direccion);
-      if (i < 0) return prev;
-      const actual = prev[i]!;
-      const copia = [...prev];
-      copia[i] = {
-        ...actual,
-        lastMessageAt: cuandoISO,
-        ultimo: resumen(tipo, texto),
-        ultimoPropio: key.fromMe === true,
-        // Lo que se está mirando no acumula pendientes: el contador existiría
-        // para avisar de algo que ya se tiene delante.
-        unreadCount:
-          evento === "message.received" && !key.fromMe && direccion !== abierto
-            ? actual.unreadCount + 1
-            : direccion === abierto ? 0 : actual.unreadCount,
-      };
-      return copia.sort((a, b) => (b.lastMessageAt ?? "").localeCompare(a.lastMessageAt ?? ""));
-    });
+    const mirando = seMira() ? alMomento.current.abierto : null;
+    setChats((prev) => aplicarALista(prev, evento, data, mirando));
+    if (!esMensaje(evento, data)) return;
 
     // Una conversación que no estaba en la lista no se puede pintar con lo que
     // trae el evento: el nombre hay que resolverlo, y eso vive en el servidor.
-    const conocida = chats.find((c) => c.address === direccion);
-    let chat = conocida;
-    if (!conocida) {
-      const r = await fetch(`/api/omni/v1/lines/${linea.id}/chats/${encodeURIComponent(direccion)}`);
-      if (!r.ok) return;
-      const { data: nuevo } = (await r.json()) as { data: Chat };
+    let chat = alMomento.current.chats.find((c) => c.address === direccion);
+    if (!chat) {
+      const r = await fetch(`/api/omni/v1/lines/${linea.id}/chats/${encodeURIComponent(direccion)}`)
+        .catch(() => null);
+      if (!r?.ok) return;
+      const nuevo = ((await r.json()) as { data: Chat }).data;
       chat = nuevo;
       setChats((prev) =>
         prev.some((c) => c.address === nuevo.address) ? prev : [nuevo, ...prev]);
@@ -449,26 +422,23 @@ export function ListaChats({ linea, iniciales }: { linea: Linea; iniciales: Chat
     /*
      * El aviso, con sus cuatro condiciones.
      *
-     * Entrante, de otra persona, de una conversación que no se tiene abierta y
+     * Entrante, de otra persona, de una conversación que no se está mirando y
      * que no está silenciada. Las cuatro juntas: avisar de lo propio, o de lo
      * que ya se está leyendo, es ruido que enseña a ignorar el aviso.
      *
      * El aviso se manda DESPUÉS de resolver el nombre: «mensaje de
      * 51988777666@lid» no identifica a nadie.
      */
-    if (
-      evento === "message.received" && !key.fromMe && direccion !== abierto
-      && chat && cuentaParaAvisar(chat)
-    ) {
-      avisar(prefs, {
+    if (evento === "message.received" && direccion !== mirando && cuentaParaAvisar(chat)) {
+      avisar(alMomento.current.prefs, {
         titulo: chat.displayName,
-        cuerpo: resumen(tipo, texto),
+        cuerpo: adelanto(data),
         etiqueta: direccion,
         alPulsar: () => router.push(
           `/lineas/${linea.id}/chats/${encodeURIComponent(direccion)}`),
       });
     }
-  }), [linea.id, chats, suscribir, abierto, prefs, router]);
+  }), [linea.id, suscribir, alDia, router]);
 
   const agenda = useAgenda(linea.id);
   const contactosBuscados = useMemo(

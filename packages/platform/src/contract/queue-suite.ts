@@ -100,6 +100,29 @@ export function runJobQueueContract(name: string, make: () => Promise<JobQueue>)
       expect(done[0]).toBe("rapida");
     });
 
+    it("la partición es de cada cola: la misma clave en otra no hace esperar", async () => {
+      /*
+       * Los envíos, las descargas y las fotos de perfil de una línea comparten
+       * clave. Con la partición común a todas las colas, un mensaje recién
+       * escrito esperaba a que bajaran las fotos encoladas antes que él.
+       */
+      const q = await open();
+      const done: string[] = [];
+      let soltar!: () => void;
+      const bajando = new Promise<void>((r) => { soltar = r; });
+      const medios = q.process("t9-medios", async () => { await bajando; done.push("foto"); });
+      const envios = q.process("t9-envios", async () => { done.push("envio"); });
+      await q.enqueue("t9-medios", {}, { partitionKey: "linea-A" });
+      await q.enqueue("t9-medios", {}, { partitionKey: "linea-A" });
+      await q.enqueue("t9-envios", {}, { partitionKey: "linea-A" });
+      await until(() => done.length === 1, "el envío sale sin esperar a las fotos");
+      expect(done).toEqual(["envio"]);
+      soltar();
+      await until(() => done.length === 3, "las fotos acaban después");
+      await medios.stop();
+      await envios.stop();
+    });
+
     it("la clave de idempotencia no encola dos veces", async () => {
       const q = await open();
       const a = await q.enqueue("t6", { v: 1 }, { idempotencyKey: "k1" });

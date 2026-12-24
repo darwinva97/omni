@@ -1,509 +1,36 @@
 import { describe, it, expect } from "vitest";
+import { getMessageSecret, messageSecretCrypto, proto, type WAMessage } from "baileys";
 import { asLineId, parseAddress, type EventEnvelope } from "@omni/shared";
-import {
-  BaileysDriver, ackToState, cifrarVoto, descifrarVoto, deterministicMessageId, encuestaDe, esVacio,
-  citadoDe, descifrarEdicion, detallesDeMedio, extractMentions, extractSecretEdit, hostDeMedio, HOST_DE_MEDIOS, extractPollVote, extractReply, extractText,
-  messageKind, toNewsletterMetadata,
-} from "./driver.js";
+import type { ConnectRequest, MessageSnapshot } from "../port.js";
+import { abrirCifrado, huellaDeOpcion } from "./anexos.js";
+import { BaileysDriver } from "./driver.js";
 import { createFakeSocket, type FakeSocketControl } from "./fake-socket.js";
-import { generateMessageIDV2 } from "baileys";
 
 const LINE = asLineId("l1");
 
 async function conectado(
-  user?: Parameters<typeof createFakeSocket>[0],
-): Promise<{ driver: BaileysDriver; fake: FakeSocketControl; eventos: EventEnvelope[] }> {
+  user?: Parameters<typeof createFakeSocket>[0], extra: Partial<ConnectRequest> = {},
+): Promise<{
+  driver: BaileysDriver; fake: FakeSocketControl; eventos: EventEnvelope[];
+  opciones: Record<string, unknown>;
+}> {
   const fake = createFakeSocket(user);
+  let opciones: Record<string, unknown> = {};
   const driver = new BaileysDriver({
-    makeSocket: () => fake.socket,
+    makeSocket: (o) => { opciones = o as Record<string, unknown>; return fake.socket; },
     fetchVersion: (async () => ({ version: [2, 3000, 1] })) as never,
     linkWaitMs: 0,
     reconnectBaseMs: 10,
   });
   const eventos: EventEnvelope[] = [];
   driver.subscribe((e) => void eventos.push(e));
-  await driver.connect({ lineId: LINE, credentials: null, saveCredentials: async () => {}, config: { orgId: "org1" } });
+  await driver.connect({
+    lineId: LINE, credentials: null, saveCredentials: async () => {}, config: { orgId: "org1" }, ...extra,
+  });
   fake.emitConnection({ connection: "open" });
   await new Promise((r) => setTimeout(r, 20));
-  return { driver, fake, eventos };
+  return { driver, fake, eventos, opciones };
 }
-
-describe("acuses de WhatsApp", () => {
-  it("traduce cada código a su estado", () => {
-    expect(ackToState(1)).toBe("sent");
-    expect(ackToState(2)).toBe("delivered");
-    expect(ackToState(3)).toBe("read");
-    expect(ackToState(4)).toBe("played");
-    expect(ackToState(0)).toBe("failed");
-  });
-
-  it("un código desconocido no inventa un estado", () => {
-    expect(ackToState(99)).toBeNull();
-    expect(ackToState(null)).toBeNull();
-    expect(ackToState(undefined)).toBeNull();
-  });
-});
-
-describe("extracción de texto", () => {
-  it("lee el texto simple", () => {
-    expect(extractText({ conversation: "hola" })).toBe("hola");
-  });
-
-  it("lee el texto con formato, que va en otro campo", () => {
-    // Asumir sólo `conversation` es el fallo más común al integrar: cualquier
-    // mensaje con enlace o con formato llega por `extendedTextMessage`.
-    expect(extractText({ extendedTextMessage: { text: "con *formato*" } })).toBe("con *formato*");
-  });
-
-  it("lee el pie de una imagen o un vídeo", () => {
-    expect(extractText({ imageMessage: { caption: "mira esto" } })).toBe("mira esto");
-    expect(extractText({ videoMessage: { caption: "vídeo" } })).toBe("vídeo");
-  });
-
-  it("un mensaje sin texto devuelve null, no cadena vacía", () => {
-    expect(extractText({ stickerMessage: {} })).toBeNull();
-    expect(extractText(null)).toBeNull();
-  });
-
-  it("desenvuelve el mensaje efímero, el de una vez y el documento con pie", () => {
-    // Sin desenvolver, un PDF con texto o una foto de una sola vez llegaban
-    // como «mensaje no compatible»: arriba solo estaba la caja.
-    expect(extractText({ ephemeralMessage: { message: { conversation: "efímero" } } }))
-      .toBe("efímero");
-    expect(extractText({ viewOnceMessageV2: { message: { imageMessage: { caption: "una vez" } } } }))
-      .toBe("una vez");
-    expect(extractText({
-      documentWithCaptionMessage: { message: { documentMessage: { caption: "el informe" } } },
-    })).toBe("el informe");
-  });
-
-  it("lee el texto de una plantilla de empresa", () => {
-    // Las manda cualquier negocio y el texto va varios niveles adentro: se
-    // veían como mensajes vacíos.
-    expect(extractText({
-      templateMessage: { interactiveMessageTemplate: { body: { text: "Hola 👋" } } },
-    })).toBe("Hola 👋");
-    expect(extractText({
-      templateMessage: { hydratedTemplate: { hydratedContentText: "tu pedido llegó" } },
-    })).toBe("tu pedido llegó");
-  });
-
-  it("lee lo que contestó quien pulsó un botón", () => {
-    expect(extractText({ buttonsResponseMessage: { selectedDisplayText: "Sí, continuar" } }))
-      .toBe("Sí, continuar");
-  });
-});
-
-describe("a qué responde un mensaje", () => {
-  const cita = (message: unknown) => extractReply({ message } as never);
-
-  it("lee el identificador, el autor y una copia del citado", () => {
-    /*
-     * WhatsApp manda la cita COMPLETA dentro del mensaje que responde. Es lo
-     * que permite enseñarla cuando el original nunca pasó por aquí —de antes
-     * de enlazar la línea— y por eso se guarda la copia, no solo el id.
-     */
-    expect(cita({
-      extendedTextMessage: {
-        text: "sí, eso",
-        contextInfo: {
-          stanzaId: "ABC123",
-          participant: "51988777666@s.whatsapp.net",
-          quotedMessage: { conversation: "¿lo tienes?" },
-        },
-      },
-    })).toEqual({
-      id: "ABC123",
-      author: "51988777666@s.whatsapp.net",
-      kind: "text",
-      text: "¿lo tienes?",
-    });
-  });
-
-  it("el contextInfo NO está arriba: vive dentro del nodo del contenido", () => {
-    // Buscarlo en la raíz es el fallo evidente, y deja sin cita a todas las
-    // respuestas a una foto o a un audio, que es la mitad de ellas.
-    const c = cita({
-      imageMessage: {
-        caption: "mira",
-        contextInfo: { stanzaId: "FOTO1", quotedMessage: { audioMessage: {} } },
-      },
-    });
-    expect(c?.id).toBe("FOTO1");
-    expect(c?.kind).toBe("audio");
-    // Un audio no tiene texto, y eso NO es una cita vacía: el panel pone su
-    // etiqueta. Por eso se devuelve `null` y no cadena vacía.
-    expect(c?.text).toBeNull();
-  });
-
-  it("también dentro de un envoltorio", () => {
-    expect(cita({
-      ephemeralMessage: {
-        message: {
-          extendedTextMessage: {
-            text: "ya va",
-            contextInfo: { stanzaId: "EFI1", quotedMessage: { conversation: "¿y eso?" } },
-          },
-        },
-      },
-    })?.id).toBe("EFI1");
-  });
-
-  it("un mensaje que no responde a nada devuelve null", () => {
-    expect(cita({ conversation: "hola" })).toBeNull();
-    // Un `contextInfo` sin `stanzaId` no es una cita: lo llevan los mensajes
-    // reenviados y los que mencionan a alguien.
-    expect(cita({
-      extendedTextMessage: { text: "@alguien", contextInfo: { mentionedJid: ["x@lid"] } },
-    })).toBeNull();
-    expect(cita(null)).toBeNull();
-  });
-});
-
-describe("encuestas", () => {
-  it("lee la pregunta, las opciones y el secreto que abre los votos", () => {
-    const e = encuestaDe({
-      message: {
-        pollCreationMessageV3: {
-          name: "¿Qué día?",
-          options: [{ optionName: "Martes 20" }, { optionName: "Martes 27" }],
-          selectableOptionsCount: 1,
-        },
-        messageContextInfo: { messageSecret: new Uint8Array(32).fill(7) },
-      },
-    } as never);
-    expect(e?.question).toBe("¿Qué día?");
-    expect(e?.options).toEqual(["Martes 20", "Martes 27"]);
-    expect(e?.secret).toBe(Buffer.alloc(32, 7).toString("base64"));
-    expect(e?.multiple).toBe(false);
-  });
-
-  it("cero opciones seleccionables significa VARIAS, no ninguna", () => {
-    /*
-     * Es lo que WhatsApp pone en una encuesta de opción múltiple. Leerlo como
-     * «ninguna» enseñaría «una respuesta» justo donde se pueden marcar varias.
-     */
-    const e = encuestaDe({
-      message: {
-        pollCreationMessage: {
-          name: "¿Qué prefieres?",
-          options: [{ optionName: "A" }, { optionName: "B" }],
-          selectableOptionsCount: 0,
-        },
-      },
-    } as never);
-    expect(e?.multiple).toBe(true);
-  });
-
-  it("un voto NO es un mensaje: sale por su propio camino", () => {
-    /*
-     * Es lo que llenó un grupo real de 143 burbujas de «mensaje no
-     * compatible»: una encuesta y todo el equipo votando.
-     */
-    const v = extractPollVote({
-      key: { id: "VOTO1", remoteJid: "120@g.us", participant: "51988777666@s.whatsapp.net" },
-      message: {
-        pollUpdateMessage: {
-          pollCreationMessageKey: {
-            id: "ENCUESTA1", fromMe: false, remoteJid: "120@g.us",
-            participant: "51900111222@s.whatsapp.net",
-          },
-          vote: { encPayload: new Uint8Array([1, 2, 3]), encIv: new Uint8Array([4, 5]) },
-          senderTimestampMs: 1700000000000,
-        },
-      },
-    } as never);
-    expect(v?.poll.id).toBe("ENCUESTA1");
-    // Las DOS direcciones: la clave de descifrado se deriva de ambas, y
-    // confundirlas no da un error, da un voto que no abre.
-    expect(v?.poll.author).toBe("51900111222@s.whatsapp.net");
-    expect(v?.voter).toBe("51988777666@s.whatsapp.net");
-    expect(v?.at).toBe(1700000000000);
-  });
-
-  it("un mensaje normal no es un voto", () => {
-    expect(extractPollVote({ key: { id: "X" }, message: { conversation: "hola" } } as never))
-      .toBeNull();
-  });
-
-  it("lee el secreto Y la copia releída de la base, que ya no son bytes", () => {
-    /*
-     * Esta prueba existe por un fallo real y caro.
-     *
-     * El nodo original se guarda tal cual, y al releerlo de JSON los bytes ya
-     * son una cadena en base64. Codificarla otra vez daba una clave distinta y
-     * un voto que no abría —sin ningún error que lo dijera—, y el motor lee el
-     * secreto justamente de ahí.
-     */
-    const secreto = Buffer.alloc(32, 7).toString("base64");
-    const releida = encuestaDe({
-      message: {
-        pollCreationMessageV3: { name: "¿Qué día?", options: [{ optionName: "A" }] },
-        messageContextInfo: { messageSecret: secreto },
-      },
-    } as never);
-    expect(releida?.secret).toBe(secreto);
-
-    const voto = extractPollVote({
-      key: { id: "V", remoteJid: "120@g.us", participant: "51988777666@s.whatsapp.net" },
-      message: {
-        pollUpdateMessage: {
-          pollCreationMessageKey: { id: "E", participant: "51900111222@s.whatsapp.net" },
-          vote: { encPayload: "AQID", encIv: "BAU=" },
-        },
-      },
-    } as never);
-    expect(voto?.vote.encPayload).toBe("AQID");
-    expect(voto?.vote.encIv).toBe("BAU=");
-  });
-
-  it("descifrar un voto devuelve las opciones que se marcaron", async () => {
-    /*
-     * Ida y vuelta con el cifrado REAL de WhatsApp: se construye el voto con
-     * las mismas primitivas que usa el teléfono y se comprueba que vuelve.
-     * Una prueba contra un doble no diría nada: lo que falla aquí es la
-     * derivación de la clave, y eso solo se ve cifrando de verdad.
-     */
-    const { createHash, createCipheriv, createHmac } = await import("node:crypto");
-    const { proto } = await import("baileys");
-
-    const pollId = "ENCUESTA1";
-    const autor = "51900111222@s.whatsapp.net";
-    const votante = "51988777666@s.whatsapp.net";
-    const secreto = Buffer.alloc(32, 9);
-    const opciones = ["Martes 20", "Martes 27", "Sede san Isidro"];
-    const elegida = "Martes 27";
-
-    const firma = Buffer.concat([
-      Buffer.from(pollId), Buffer.from(autor), Buffer.from(votante),
-      Buffer.from("Poll Vote"), Buffer.from([1]),
-    ]);
-    const key0 = createHmac("sha256", Buffer.alloc(32)).update(secreto).digest();
-    const clave = createHmac("sha256", key0).update(firma).digest();
-
-    const payload = proto.Message.PollVoteMessage.encode({
-      selectedOptions: [createHash("sha256").update(elegida).digest()],
-    }).finish();
-
-    const iv = Buffer.alloc(12, 3);
-    const cifrador = createCipheriv("aes-256-gcm", clave, iv);
-    cifrador.setAAD(Buffer.from(`${pollId} ${votante}`));
-    const cuerpo = Buffer.concat([
-      cifrador.update(payload), cifrador.final(), cifrador.getAuthTag(),
-    ]);
-
-    /*
-     * El voto y la encuesta pasan por JSON antes de abrirse, que es por donde
-     * pasan de verdad: el motor los lee de la base. Si el ida y vuelta solo se
-     * probara con los bytes en memoria, el fallo del doble codificado no
-     * saldría aquí nunca.
-     */
-    const nodoEncuesta = JSON.parse(JSON.stringify({
-      message: {
-        pollCreationMessageV3: {
-          name: "¿Qué día?", options: opciones.map((o) => ({ optionName: o })),
-        },
-        messageContextInfo: { messageSecret: secreto.toString("base64") },
-      },
-    }));
-    const nodoVoto = JSON.parse(JSON.stringify({
-      key: { id: "V", remoteJid: "120@g.us", participant: votante },
-      message: {
-        pollUpdateMessage: {
-          pollCreationMessageKey: { id: pollId, participant: autor },
-          vote: { encPayload: cuerpo.toString("base64"), encIv: iv.toString("base64") },
-        },
-      },
-    }));
-
-    const e = encuestaDe(nodoEncuesta as never)!;
-    const v = extractPollVote(nodoVoto as never)!;
-    expect(descifrarVoto(
-      v.vote,
-      { pollId: v.poll.id, pollAuthor: v.poll.author, voter: v.voter, secret: e.secret! },
-      e.options,
-    )).toEqual([elegida]);
-  });
-});
-
-describe("votar en una encuesta", () => {
-  const secreto = Buffer.alloc(32, 7).toString("base64");
-  const opciones = ["Lunes", "Martes", "Miércoles"];
-  /** Una encuesta ajena en un grupo por LID, como la guarda el motor. */
-  const original = {
-    key: {
-      id: "ENC1", remoteJid: "120363405888628569@g.us", fromMe: false,
-      participant: "200000000000001@lid", participantAlt: "51900111222@s.whatsapp.net",
-    },
-    message: {
-      pollCreationMessageV3: {
-        name: "¿Qué día?", options: opciones.map((o) => ({ optionName: o })),
-        selectableOptionsCount: 0,
-      },
-      messageContextInfo: { messageSecret: secreto },
-    },
-  };
-
-  it("cifrar y descifrar dan las mismas opciones, también varias o ninguna", () => {
-    const ctx = { pollId: "P", pollAuthor: "a@lid", voter: "b@lid", secret: secreto };
-    for (const elegidas of [["Martes"], ["Lunes", "Miércoles"], []]) {
-      expect(descifrarVoto(cifrarVoto(elegidas, ctx), ctx, opciones)).toEqual(elegidas);
-    }
-  });
-
-  it("en un grupo por LID cifra con los dos LID, no con los teléfonos", async () => {
-    /*
-     * Es lo que decide si alguien más puede leer el voto: quien lo recibe
-     * deriva la clave con las direcciones del sobre, y en este grupo el sobre
-     * trae LID. Con el teléfono de cualquiera de los dos, no abre.
-     */
-    const { driver, fake } = await conectado({
-      id: "51999888777:4@s.whatsapp.net", lid: "300000000000009:4@lid", name: "Línea",
-    });
-    const grupo = parseAddress("120363405888628569@g.us");
-    await driver.votePoll(LINE, grupo, { messageId: "ENC1", raw: original }, ["Martes"]);
-
-    expect(fake.relayed).toHaveLength(1);
-    const { jid, message } = fake.relayed[0]! as {
-      jid: string;
-      message: { pollUpdateMessage: {
-        pollCreationMessageKey: Record<string, unknown>;
-        vote: { encPayload: Uint8Array; encIv: Uint8Array };
-      } };
-    };
-    expect(jid).toBe(grupo.value);
-    // Sin `polltype="vote"` el servidor lo acepta y no llega a ningún teléfono.
-    expect(fake.relayed[0]!.options).toMatchObject({
-      additionalNodes: [{ tag: "meta", attrs: { polltype: "vote" } }],
-    });
-    const nodo = message.pollUpdateMessage;
-    expect(nodo.pollCreationMessageKey).toMatchObject({
-      id: "ENC1", fromMe: false, participant: "200000000000001@lid",
-    });
-    const voto = {
-      encPayload: Buffer.from(nodo.vote.encPayload).toString("base64"),
-      encIv: Buffer.from(nodo.vote.encIv).toString("base64"),
-    };
-    const abrir = (pollAuthor: string, voter: string) =>
-      descifrarVoto(voto, { pollId: "ENC1", pollAuthor, voter, secret: secreto }, opciones);
-    expect(abrir("200000000000001@lid", "300000000000009@lid")).toEqual(["Martes"]);
-    expect(() => abrir("51900111222@s.whatsapp.net", "51999888777@s.whatsapp.net")).toThrow();
-  });
-
-  it("sin el original no hay secreto, y lo dice en vez de mandar un voto ilegible", async () => {
-    const { driver, fake } = await conectado();
-    const err = await driver.votePoll(
-      LINE, parseAddress("120@g.us"), { messageId: "X", raw: null }, ["Lunes"],
-    ).catch((e: unknown) => e as { code?: string });
-    expect(err).toMatchObject({ code: "validation_failed" });
-    expect(fake.relayed).toHaveLength(0);
-  });
-
-  it("al recibir un voto, ofrece de reserva las direcciones tal como vienen", () => {
-    // `getKeyAuthor` elige el teléfono; en un grupo por LID se cifró con el LID.
-    const v = extractPollVote({
-      key: {
-        id: "V", remoteJid: "120@g.us",
-        participant: "200000000000002@lid", participantAlt: "51911222333@s.whatsapp.net",
-      },
-      message: {
-        pollUpdateMessage: {
-          pollCreationMessageKey: {
-            id: "ENC1", participant: "200000000000001@lid",
-            participantAlt: "51900111222@s.whatsapp.net",
-          },
-          vote: { encPayload: "AQID", encIv: "BAU=" },
-        },
-      },
-    } as never)!;
-    expect(v.voter).toBe("51911222333@s.whatsapp.net");
-    expect(v.alternativas.voters).toContain("200000000000002@lid");
-    expect(v.alternativas.authors).toContain("200000000000001@lid");
-  });
-});
-
-describe("sobres vacíos", () => {
-  it("un sobre que solo lleva datos de cifrado o de contexto no es un mensaje", () => {
-    /*
-     * Son la mitad de los que aparecían en el hilo como «mensaje no
-     * compatible». No ha pasado nada que contar: ni se publican.
-     */
-    const v = (message: unknown) => esVacio({ message } as never);
-    expect(v({ messageContextInfo: {} })).toBe(true);
-    expect(v({ senderKeyDistributionMessage: {} })).toBe(true);
-    expect(v({ messageContextInfo: {}, senderKeyDistributionMessage: {} })).toBe(true);
-    expect(v(null)).toBe(true);
-    // La cabecera de un álbum y el registro de una llamada tampoco: lo que
-    // cuentan llega por su lado —las fotos sueltas, el evento de llamada—.
-    expect(v({ albumMessage: { expectedImageCount: 3 } })).toBe(true);
-    expect(v({ call: { callKey: "x" } })).toBe(true);
-  });
-
-  it("pero uno con contenido al lado de esos datos sí lo es", () => {
-    const v = (message: unknown) => esVacio({ message } as never);
-    expect(v({ messageContextInfo: {}, conversation: "hola" })).toBe(false);
-    expect(v({ ephemeralMessage: { message: { conversation: "hola" } } })).toBe(false);
-  });
-});
-
-describe("tipo de mensaje", () => {
-  it("reconoce los tipos habituales", () => {
-    const k = (message: unknown) => messageKind({ message } as never);
-    expect(k({ conversation: "x" })).toBe("text");
-    expect(k({ extendedTextMessage: { text: "x" } })).toBe("text");
-    expect(k({ imageMessage: {} })).toBe("image");
-    expect(k({ audioMessage: {} })).toBe("audio");
-    expect(k({ pollCreationMessageV3: {} })).toBe("poll");
-    expect(k({ protocolMessage: {} })).toBe("system");
-    expect(k(null)).toBe("unknown");
-    expect(k({ algoNuevo: {} })).toBe("unknown");
-  });
-
-  it("clasifica lo que manda una empresa, en vez de darlo por ilegible", () => {
-    const k = (message: unknown) => messageKind({ message } as never);
-    expect(k({ templateMessage: {} })).toBe("template");
-    expect(k({ interactiveMessage: {} })).toBe("template");
-    expect(k({ buttonsMessage: {} })).toBe("buttons");
-    expect(k({ listMessage: {} })).toBe("list");
-    // Pulsar un botón es contestar: para el hilo, eso es texto.
-    expect(k({ buttonsResponseMessage: {} })).toBe("text");
-  });
-
-  it("mira DENTRO del envoltorio, no la caja", () => {
-    const k = (message: unknown) => messageKind({ message } as never);
-    expect(k({ viewOnceMessageV2: { message: { imageMessage: {} } } })).toBe("image");
-    expect(k({ documentWithCaptionMessage: { message: { documentMessage: {} } } }))
-      .toBe("document");
-    expect(k({ ephemeralMessage: { message: { audioMessage: {} } } })).toBe("audio");
-  });
-});
-
-describe("identificador derivado", () => {
-  it("la misma orden produce siempre el mismo identificador", () => {
-    expect(deterministicMessageId("pedido-42")).toBe(deterministicMessageId("pedido-42"));
-    expect(deterministicMessageId("pedido-42")).not.toBe(deterministicMessageId("pedido-43"));
-  });
-
-  it("tiene la MISMA forma que el que genera Baileys", () => {
-    /*
-     * Se compara contra el generador DE BAILEYS, no contra una longitud
-     * escrita aquí a mano.
-     *
-     * La versión anterior de esta prueba afirmaba 28 dígitos hexadecimales
-     * porque es lo que ponía el código, y el código estaba mal: Baileys usa
-     * 18. Con la longitud equivocada el servidor de WhatsApp acepta el envío,
-     * devuelve identificador y hasta manda acuses de lectura, y el mensaje no
-     * aparece en NINGÚN cliente —ni en el teléfono de quien lo envía—. Una
-     * prueba que repite lo que dice el código no comprueba nada.
-     */
-    const nuestro = deterministicMessageId("x");
-    const deBaileys = generateMessageIDV2("51999888777@s.whatsapp.net");
-
-    expect(nuestro).toHaveLength(deBaileys.length);
-    expect(nuestro).toMatch(/^3EB0[0-9A-F]+$/);
-    expect(deBaileys).toMatch(/^3EB0[0-9A-F]+$/);
-  });
-});
 
 describe("driver de Baileys: conexión", () => {
   it("emite el QR y no se da por conectado hasta que abre", async () => {
@@ -619,7 +146,8 @@ describe("driver de Baileys: ingesta", () => {
     ]);
     await new Promise((r) => setTimeout(r, 20));
     const recibo = eventos.find((e) => e.event === "message.receipt")!;
-    expect((recibo.data as { state: string }).state).toBe("read");
+    // 3 es DELIVERY_ACK: entregado, no leído.
+    expect((recibo.data as { state: string }).state).toBe("delivered");
   });
 
   it("una llamada entrante se publica y se puede rechazar", async () => {
@@ -688,43 +216,6 @@ describe("capacidades declaradas", () => {
   it("se declara como transporte NO oficial", () => {
     const driver = new BaileysDriver();
     expect(driver.descriptor.risk).toBe("unofficial");
-  });
-});
-
-describe("reintentos que pide el destinatario", () => {
-  it("conserva lo enviado para poder servir el reintento", async () => {
-    /*
-     * Cuando un dispositivo no consigue descifrar un mensaje pide un
-     * REINTENTO, y Baileys nos lo reclama por `getMessage`. Devolver
-     * `undefined` —lo que se hacía— significa «no lo tengo»: ese dispositivo
-     * se queda sin el mensaje y no hay ningún error por nuestra parte.
-     */
-    const fake = createFakeSocket({ id: "51999888777:1@s.whatsapp.net" });
-    let opciones: Record<string, unknown> = {};
-    const driver = new BaileysDriver({
-      makeSocket: (o) => { opciones = o as Record<string, unknown>; return fake.socket; },
-      fetchVersion: (async () => ({ version: [2, 3000, 1] })) as never,
-      // Sin espera: el enlace lo simula `emitConnection` justo después.
-      linkWaitMs: 0,
-    });
-    const line = asLineId("l-retry");
-    await driver.connect({
-      lineId: line, credentials: null, saveCredentials: async () => {},
-      config: { orgId: "org1" },
-    });
-    fake.emitConnection({ connection: "open" });
-    await new Promise((r) => setTimeout(r, 10));
-
-    const receipt = await driver.send({
-      lineId: line, to: parseAddress("51988777666"), clientMessageId: "r-1",
-      kind: "text", input: { to: "51988777666", text: "hola" },
-    });
-
-    const getMessage = opciones["getMessage"] as (k: { id: string }) => Promise<unknown>;
-    expect(typeof getMessage).toBe("function");
-    expect(await getMessage({ id: receipt.providerMessageId })).toBeDefined();
-    // Y de uno que no es nuestro, no se inventa nada.
-    expect(await getMessage({ id: "NO-ES-NUESTRO" })).toBeUndefined();
   });
 });
 
@@ -889,228 +380,6 @@ describe("lo escrito desde otro dispositivo", () => {
   });
 });
 
-describe("metadatos de un canal", () => {
-  it("lee la respuesta CRUDA que da Baileys al consultar un canal existente", () => {
-    /*
-     * Es la forma real de `newsletterMetadata`, copiada de lo que devuelve el
-     * servidor. Solo se leía la forma plana —la de CREAR un canal— y todo
-     * canal existente salía con el nombre vacío.
-     */
-    const m = toNewsletterMetadata({
-      id: "120363233417321714@newsletter",
-      thread_metadata: {
-        name: { text: "Noticias del barrio" },
-        description: { text: "Lo que pasa cerca" },
-        invite: "0029VaAbCd",
-        subscribers_count: "1532",
-        verification: "VERIFIED",
-        creation_time: "1700000000",
-      },
-      viewer_metadata: { role: "SUBSCRIBER" },
-    } as never);
-    expect(m.name).toBe("Noticias del barrio");
-    expect(m.description).toBe("Lo que pasa cerca");
-    expect(m.inviteCode).toBe("0029VaAbCd");
-    expect(m.subscribers).toBe(1532);
-    expect(m.verified).toBe(true);
-    expect(m.role).toBe("subscriber");
-    expect(m.createdAt).toBe(1700000000 * 1000);
-  });
-
-  it("y sigue leyendo la plana, la de crear un canal", () => {
-    const m = toNewsletterMetadata({
-      id: "1@newsletter", name: "Nuevo", subscribers: 0, creation_time: 1700000000,
-    });
-    expect(m.name).toBe("Nuevo");
-    expect(m.subscribers).toBe(0);
-  });
-
-  it("acepta el nombre como cadena, que es lo que dicen los tipos de Baileys", () => {
-    expect(toNewsletterMetadata({
-      id: "2@newsletter", thread_metadata: { name: "Como cadena" },
-    } as never).name).toBe("Como cadena");
-  });
-});
-
-describe("a quién menciona un mensaje", () => {
-  const de = (message: unknown) => extractMentions({ message } as never);
-
-  it("lee las direcciones mencionadas del nodo del contenido", () => {
-    /*
-     * El texto solo trae `@120238196658384`; quién es ese número viene aquí.
-     * Nunca se había leído: 110 mensajes con menciones y ninguna guardada.
-     */
-    expect(de({
-      extendedTextMessage: {
-        text: "@120238196658384 porfa",
-        contextInfo: { mentionedJid: ["120238196658384@lid"] },
-      },
-    })).toEqual(["120238196658384@lid"]);
-  });
-
-  it("también en el pie de una foto y dentro de un envoltorio", () => {
-    expect(de({
-      ephemeralMessage: {
-        message: {
-          imageMessage: {
-            caption: "mira @51952631806",
-            contextInfo: { mentionedJid: ["51952631806@s.whatsapp.net"] },
-          },
-        },
-      },
-    })).toEqual(["51952631806@s.whatsapp.net"]);
-  });
-
-  it("sin menciones, lista vacía; y no repite ni acepta basura", () => {
-    expect(de({ conversation: "hola" })).toEqual([]);
-    expect(de({
-      extendedTextMessage: {
-        text: "x", contextInfo: { mentionedJid: ["1@lid", "1@lid", 42, "sin-arroba"] },
-      },
-    })).toEqual(["1@lid"]);
-  });
-});
-
-describe("lo que hace falta para citar un fichero", () => {
-  it("un audio: duración, sin imagen", () => {
-    expect(detallesDeMedio({ audioMessage: { seconds: 15, ptt: false, mimetype: "audio/ogg" } }))
-      .toEqual({ thumb: null, seconds: 15, ptt: false, fileName: null });
-  });
-
-  it("una nota de voz se distingue de un fichero de audio", () => {
-    expect(detallesDeMedio({ audioMessage: { seconds: 4, ptt: true } }).ptt).toBe(true);
-  });
-
-  it("una foto trae su miniatura, en bytes o ya en base64 al releerla", () => {
-    expect(detallesDeMedio({ imageMessage: { jpegThumbnail: new Uint8Array([1, 2, 3]) } }).thumb)
-      .toBe("AQID");
-    expect(detallesDeMedio({ imageMessage: { jpegThumbnail: "AQID" } }).thumb).toBe("AQID");
-  });
-
-  it("un documento, su nombre; y dentro de un envoltorio también", () => {
-    expect(detallesDeMedio({
-      documentWithCaptionMessage: { message: { documentMessage: { fileName: "Constancia.pdf" } } },
-    }).fileName).toBe("Constancia.pdf");
-  });
-
-  it("la copia del citado que viaja dentro de la respuesta", () => {
-    const citado = citadoDe({
-      extendedTextMessage: {
-        text: "XDDDD",
-        contextInfo: { stanzaId: "A", quotedMessage: { audioMessage: { seconds: 15 } } },
-      },
-    });
-    expect(detallesDeMedio(citado).seconds).toBe(15);
-  });
-});
-
-describe("de qué servidor bajar un fichero", () => {
-  it("un servidor de relleno sin ruta NO se usa: es lo que dejaba 106 stickers sin bajar", () => {
-    expect(hostDeMedio("https://a.whatsapp.net")).toBe(HOST_DE_MEDIOS);
-    expect(hostDeMedio("https://a.whatsapp.net/")).toBe(HOST_DE_MEDIOS);
-  });
-
-  it("una URL completa de WhatsApp sí, con su servidor", () => {
-    expect(hostDeMedio("https://mmg.whatsapp.net/v/t62.15575-24/1_n.enc?ccb=11-4"))
-      .toBe("mmg.whatsapp.net");
-    expect(hostDeMedio("https://media-lim1-1.cdn.whatsapp.net/v/t62/1_n.enc"))
-      .toBe("media-lim1-1.cdn.whatsapp.net");
-  });
-
-  it("nada que no sea de WhatsApp, ni sin https, ni basura", () => {
-    expect(hostDeMedio("https://evil.example/v/t62/1_n.enc")).toBe(HOST_DE_MEDIOS);
-    expect(hostDeMedio("https://whatsapp.net.evil.example/v/1")).toBe(HOST_DE_MEDIOS);
-    expect(hostDeMedio("http://mmg.whatsapp.net/v/1")).toBe(HOST_DE_MEDIOS);
-    expect(hostDeMedio("no es una url")).toBe(HOST_DE_MEDIOS);
-    expect(hostDeMedio(null)).toBe(HOST_DE_MEDIOS);
-  });
-});
-
-describe("ediciones cifradas", () => {
-  /*
-   * Una edición REAL, sacada de un grupo, con el secreto de su mensaje
-   * original. La receta se dedujo de 50 ediciones reales: si cambiara, esta
-   * prueba es la que lo diría —el GCM no abre con una clave casi buena—.
-   */
-  const REAL = {"id": "3EB01DDC7B8BD21BAACE51", "author": "13061666689054@lid", "secret": "lGoYh9lNLOd82l33ZR+b2CCCHrbrMqqePxigZIgBTPQ=", "encPayload": "KlRxAT2oYUrX1GWa7iyw/Akw46K2T5jNttsqu7FxbH1DGS8qHGfMv9aM1J2n1MHxYHd1dCbI1YAhZ/UMbrpCnNdIK29HERjvAG3hfegllrXjegm76N5SpUm/ViiRiwauZgEbgiH+n/9btHyhQV8+jbN9uphCD5p3wpnITmS3Ice1TtsO8MLc3aKzD3pw71EHPNB+UqbnRYCZLDsL490b9Z12Yn9DBJaCNvo=", "encIv": "ZkRYE4iWgYoXkLhh"};
-
-  it("abre la edición y devuelve el texto nuevo", () => {
-    const r = descifrarEdicion(
-      { encPayload: REAL.encPayload, encIv: REAL.encIv },
-      { messageId: REAL.id, author: REAL.author, secret: REAL.secret },
-    );
-    expect(r.text).toBe("ya tuvimos un vecino regidor q al mes presumia su camioneta");
-    // La fecha de la edición, como número de verdad: venía como `Long` de
-    // protobuf y salía NaN, que hacía fallar el guardado de toda edición real.
-    expect(Number.isFinite(r.editedAt)).toBe(true);
-    expect(r.editedAt).toBeGreaterThan(1_700_000_000_000);
-  });
-
-  it("con otra dirección no abre: lanza, no inventa", () => {
-    expect(() => descifrarEdicion(
-      { encPayload: REAL.encPayload, encIv: REAL.encIv },
-      { messageId: REAL.id, author: "51900000000@s.whatsapp.net", secret: REAL.secret },
-    )).toThrow();
-  });
-
-  it("una edición no es un mensaje: sale como cambio del original", () => {
-    const e = extractSecretEdit({
-      key: { id: "EDIT1", remoteJid: "120@g.us", participant: REAL.author, fromMe: false },
-      messageTimestamp: 1700000000,
-      message: {
-        messageContextInfo: {},
-        secretEncryptedMessage: {
-          targetMessageKey: { id: REAL.id, fromMe: true, remoteJid: "120@g.us" },
-          encPayload: REAL.encPayload, encIv: REAL.encIv, secretEncType: "MESSAGE_EDIT",
-        },
-      },
-    } as never);
-    expect(e?.key).toMatchObject({ id: REAL.id, remoteJid: "120@g.us" });
-    expect(e?.author).toBe(REAL.author);
-    expect(e?.cifrado.tipo).toBe("MESSAGE_EDIT");
-  });
-
-  it("la dirección del sobre TAL CUAL va primero, aunque traiga el teléfono", () => {
-    // Con el teléfono primero —lo que hace `getKeyAuthor`— 23 de 50 ediciones
-    // reales no abrían.
-    const e = extractSecretEdit({
-      key: { id: "E", remoteJid: "120@g.us", participant: "43276124028961@lid",
-        participantAlt: "51926611850@s.whatsapp.net", fromMe: false },
-      message: { secretEncryptedMessage: {
-        targetMessageKey: { id: "O" }, encPayload: "AA==", encIv: "AA==", secretEncType: 2,
-      } },
-    } as never);
-    expect(e?.author).toBe("43276124028961@lid");
-    expect(e?.alternativas).toContain("51926611850@s.whatsapp.net");
-  });
-
-  it("lo editado desde el propio teléfono: nuestro participante, sin dispositivo", () => {
-    const e = extractSecretEdit({
-      key: { id: "E", remoteJid: "120@g.us", participant: "137237811437725@lid", fromMe: true },
-      message: { secretEncryptedMessage: {
-        targetMessageKey: { id: "O", fromMe: true }, encPayload: "AA==", encIv: "AA==",
-        secretEncType: "MESSAGE_EDIT",
-      } },
-    } as never, "51936854713:25@s.whatsapp.net");
-    expect(e?.author).toBe("137237811437725@lid");
-    expect(e?.alternativas).toContain("51936854713@s.whatsapp.net");
-  });
-
-  it("un mensaje normal no es una edición", () => {
-    expect(extractSecretEdit({ key: { id: "X", remoteJid: "a@lid" }, message: { conversation: "hola" } } as never))
-      .toBeNull();
-  });
-
-  it("fijar un mensaje y compartir el historial son avisos con su texto", () => {
-    const k = (message: unknown) => messageKind({ message } as never);
-    expect(k({ pinInChatMessage: { type: "PIN_FOR_ALL" } })).toBe("notice");
-    expect(extractText({ pinInChatMessage: { type: "PIN_FOR_ALL" } })).toBe("fijó un mensaje");
-    expect(extractText({ pinInChatMessage: { type: 2 } })).toBe("dejó de fijar un mensaje");
-    expect(k({ messageHistoryNotice: {} })).toBe("notice");
-    expect(esVacio({ message: { messageContextInfo: {}, messageHistoryBundle: {} } } as never)).toBe(true);
-  });
-});
-
 describe("reenviar", () => {
   it("abre el sobre guardado y reenvía el mensaje de Baileys que va dentro", async () => {
     const { driver, fake } = await conectado();
@@ -1129,7 +398,9 @@ describe("reenviar", () => {
     );
     const ultimo = fake.sent.at(-1)!;
     expect(ultimo.jid).toBe("51977666555@s.whatsapp.net");
-    expect((ultimo.content as { forward: unknown }).forward).toEqual(original);
+    const { forward } = ultimo.content as { forward: WAMessage };
+    expect(forward.key).toEqual(original.key);
+    expect(forward.message?.conversation).toBe("el catálogo");
   });
 
   it("sin el original lo dice, y nombra quién sí sabe reenviarlo", async () => {
@@ -1336,7 +607,7 @@ describe("guardado de credenciales", () => {
     expect(leer(guardados[0]!).keys.session).toEqual({ ultimo: { n: 1 } });
   });
 
-  it("flush guarda lo pendiente de todas las líneas sin desconectarlas", async () => {
+  it("flush guarda lo pendiente de todas las líneas sin darlas por desconectadas", async () => {
     const { driver, auth, guardados } = await conAlmacen(60_000);
     await auth.keys.set({ session: { a: { n: 1 } } });
 
@@ -1456,3 +727,538 @@ describe("reconexión", () => {
     expect(versiones()).toBe(1);
   });
 });
+
+// ─────────────────────────────────────────── reacciones, votos y acuses
+
+const YO = { id: "51999888777:4@s.whatsapp.net", lid: "300000000000009:4@lid", name: "Línea" };
+const MI_PN = "51999888777@s.whatsapp.net";
+const MI_LID = "300000000000009@lid";
+const GRUPO = "120363405888628569@g.us";
+const ANA = { lid: "200000000000001@lid", pn: "51900111222@s.whatsapp.net" };
+const LUIS = { lid: "200000000000002@lid", pn: "51911222333@s.whatsapp.net" };
+
+/**
+ * Espera a que no llegue nada más. Con un plazo fijo estas pruebas fallaban en
+ * cuanto la máquina iba cargada.
+ */
+async function reposo(llegadas: readonly unknown[] = [], paso = 10): Promise<void> {
+  for (let quietas = 0, antes = llegadas.length; quietas < 3; antes = llegadas.length) {
+    await new Promise((r) => setTimeout(r, paso));
+    quietas = llegadas.length === antes ? quietas + 1 : 0;
+  }
+}
+const datos = (eventos: EventEnvelope[], event: string) =>
+  eventos.filter((e) => e.event === event).map((e) => e.data as Record<string, unknown>);
+
+/** Los mensajes que «tiene la base», para que el driver los pida. */
+function conGuardados(...ms: { key: Record<string, unknown>; message: object }[]): Partial<ConnectRequest> {
+  return {
+    loadMessage: async ({ id, chat, fromMe }) => {
+      const m = ms.find((x) => x.key["id"] === id && x.key["remoteJid"] === chat
+        && (fromMe === undefined || Boolean(x.key["fromMe"]) === fromMe));
+      // Tal como se guarda: el sobre del evento con el nodo dentro.
+      return m ? JSON.parse(JSON.stringify({ key: m.key, kind: "text", raw: m })) as unknown : null;
+    },
+  };
+}
+
+const secreto = Buffer.alloc(32, 7);
+const OPCIONES = ["Lunes", "Martes", "Miércoles"];
+/** Una encuesta de Ana en un grupo por LID. */
+const encuesta = {
+  key: { id: "ENC1", remoteJid: GRUPO, fromMe: false, participant: ANA.lid, participantAlt: ANA.pn },
+  message: {
+    pollCreationMessageV3: {
+      name: "¿Qué día?", options: OPCIONES.map((o) => ({ optionName: o })), selectableOptionsCount: 0,
+    },
+    messageContextInfo: { messageSecret: secreto.toString("base64") },
+  },
+};
+
+/** El voto de Luis, cifrado como lo cifra su teléfono. */
+function votoDeLuis(id: string, elegidas: string[], at = 1_800_000_000_000) {
+  const encIv = Buffer.alloc(12, id.length);
+  const plano = proto.Message.PollVoteMessage.encode({
+    selectedOptions: elegidas.map((o) => Buffer.from(huellaDeOpcion(o), "hex")),
+  }).finish();
+  return {
+    key: { id, remoteJid: GRUPO, fromMe: false, participant: LUIS.lid, participantAlt: LUIS.pn },
+    messageTimestamp: Math.floor(at / 1000),
+    message: { pollUpdateMessage: {
+      pollCreationMessageKey: { id: "ENC1", remoteJid: GRUPO, fromMe: false, participant: ANA.lid },
+      vote: {
+        encIv,
+        encPayload: messageSecretCrypto.encryptAddon(
+          plano, secreto, encIv, "ENC1", { originalSender: ANA.lid, addonSender: LUIS.lid }, "Poll Vote"),
+      },
+      senderTimestampMs: at,
+    } },
+  };
+}
+
+describe("reacciones que llegan", () => {
+  const reaccion = (id: string, message: object, extra: object = {}) => ({
+    key: { id, remoteJid: GRUPO, fromMe: false, participant: LUIS.lid, participantAlt: LUIS.pn, ...extra },
+    messageTimestamp: 1_800_000_000, message,
+  });
+  const pulgar = { reactionMessage: {
+    key: { id: "M1", remoteJid: GRUPO, fromMe: false, participant: ANA.lid }, text: "👍",
+    senderTimestampMs: 1_799_999_999_000,
+  } };
+
+  it("salen como reacción de quien reacciona, y NO como un mensaje más", async () => {
+    const { fake, eventos } = await conectado(YO);
+    fake.emitRaw("messages.upsert", { type: "notify", messages: [reaccion("R1", pulgar)] });
+    await reposo(eventos);
+    expect(datos(eventos, "message.reaction")).toEqual([{
+      key: { id: "M1", remoteJid: GRUPO, fromMe: false, participant: ANA.lid },
+      emoji: "👍", reactor: LUIS.lid, reactorAlt: LUIS.pn, fromMe: false, at: 1_799_999_999_000,
+    }]);
+    // Un pulgar arriba no es un «mensaje recibido»: disparaba las reglas.
+    expect(eventos.some((e) => e.event === "message.received")).toBe(false);
+  });
+
+  it("el evento derivado de Baileys no la cuenta otra vez", async () => {
+    // Llega por los dos sitios; hacer caso a ambos la duplicaba.
+    const { fake, eventos } = await conectado(YO);
+    fake.emitRaw("messages.upsert", { type: "notify", messages: [reaccion("R1", pulgar)] });
+    fake.emitRaw("messages.reaction", [{
+      key: { id: "M1", remoteJid: GRUPO, fromMe: false, participant: ANA.lid },
+      reaction: { key: { id: "R1", remoteJid: GRUPO, participant: LUIS.lid }, text: "👍" },
+    }]);
+    await reposo(eventos);
+    expect(datos(eventos, "message.reaction")).toHaveLength(1);
+  });
+
+  it("puesta desde el teléfono de la línea, es nuestra", async () => {
+    const { fake, eventos } = await conectado(YO);
+    fake.emitRaw("messages.upsert", { type: "append", messages: [
+      reaccion("R1", pulgar, { fromMe: true, participant: MI_LID }),
+    ] });
+    await reposo(eventos);
+    expect(datos(eventos, "message.reaction")[0]).toMatchObject({ fromMe: true, reactor: MI_PN, reactorAlt: MI_LID });
+  });
+});
+
+describe("votos que llegan", () => {
+  it("se abren con la encuesta guardada y salen con quién votó y qué", async () => {
+    const { fake, eventos } = await conectado(YO, conGuardados(encuesta));
+    fake.emitRaw("messages.upsert", { type: "notify", messages: [votoDeLuis("V1", ["Martes"])] });
+    await reposo(eventos);
+    expect(datos(eventos, "poll.vote")).toEqual([{
+      key: { id: "ENC1", remoteJid: GRUPO, fromMe: false, participant: ANA.lid },
+      poll: { id: "ENC1" }, voter: LUIS.lid, voterAlt: LUIS.pn, fromMe: false,
+      huellas: [huellaDeOpcion("Martes")], at: 1_800_000_000_000,
+    }]);
+    expect(eventos.some((e) => e.event === "message.received")).toBe(false);
+  });
+
+  it("uno que llega ANTES que su encuesta espera por ella y no se pierde", async () => {
+    // Al ponerse al día, WhatsApp no garantiza el orden entre conversaciones
+    // ni entre remitentes: el voto se intentaba abrir, no había secreto, y
+    // desaparecía.
+    const guardados: (typeof encuesta)[] = [];
+    const { fake, eventos } = await conectado(YO, {
+      loadMessage: async ({ id }) => guardados.find((m) => m.key.id === id) ?? null,
+    });
+    fake.emitRaw("messages.upsert", { type: "notify", messages: [
+      votoDeLuis("V1", ["Lunes"], 1_800_000_000_000), votoDeLuis("V22", ["Martes"], 1_800_000_005_000),
+    ] });
+    await reposo(eventos);
+    expect(datos(eventos, "poll.vote")).toEqual([]);
+
+    guardados.push(encuesta);
+    fake.emitRaw("messages.upsert", { type: "notify", messages: [{ ...encuesta, messageTimestamp: 1_799_999_990 }] });
+    await reposo(eventos);
+    expect(datos(eventos, "poll.vote").map((d) => d["huellas"]))
+      .toEqual([[huellaDeOpcion("Lunes")], [huellaDeOpcion("Martes")]]);
+    // La encuesta primero, y detrás sus votos.
+    const orden = eventos.map((e) => e.event).filter((e) => e === "message.received" || e === "poll.vote");
+    expect(orden).toEqual(["message.received", "poll.vote", "poll.vote"]);
+  });
+
+  it("los de una ráfaga leen la encuesta UNA vez de la base", async () => {
+    let consultas = 0;
+    const { fake, eventos } = await conectado(YO, {
+      loadMessage: async () => { consultas++; return encuesta; },
+    });
+    fake.emitRaw("messages.upsert", {
+      type: "notify", messages: Array.from({ length: 30 }, (_, i) => votoDeLuis(`V${"x".repeat(i)}`, ["Martes"])),
+    });
+    await reposo(eventos);
+    expect(datos(eventos, "poll.vote")).toHaveLength(30);
+    expect(consultas).toBe(1);
+  });
+});
+
+describe("reaccionar, votar, leer y citar", () => {
+  const grupo = parseAddress(GRUPO);
+
+  it("reaccionar en un grupo dice de quién es el mensaje, con la dirección de ese grupo", async () => {
+    const { driver, fake } = await conectado(YO);
+    await driver.react(LINE, grupo, { id: "ENC1", fromMe: false, author: ANA.pn, raw: { raw: encuesta } }, "👍");
+    expect(fake.sent.at(-1)).toMatchObject({
+      jid: GRUPO,
+      content: { react: { text: "👍", key: { id: "ENC1", fromMe: false, participant: ANA.lid } } },
+    });
+  });
+
+  it("a un mensaje propio, como propio; y vacío la retira", async () => {
+    const { driver, fake } = await conectado(YO);
+    await driver.react(LINE, parseAddress(ANA.pn), { id: "MIO", fromMe: true }, "");
+    expect(fake.sent.at(-1)!.content)
+      .toEqual({ react: { text: "", key: { id: "MIO", remoteJid: ANA.pn, fromMe: true } } });
+  });
+
+  it("en el grupo de avisos de una comunidad va cifrada, y los demás la pueden abrir", async () => {
+    const { driver, fake } = await conectado(YO);
+    fake.grupo = { isCommunityAnnounce: true, addressingMode: "lid" } as never;
+    await driver.react(LINE, grupo, { id: "ENC1", fromMe: false, raw: { raw: encuesta } }, "🙏");
+
+    expect(fake.sent).toHaveLength(0);
+    const { message } = fake.relayed[0]! as { message: proto.IMessage };
+    // La abre Luis, desde su teléfono, con el mensaje original.
+    const r = await abrirCifrado(
+      { key: { id: "X", remoteJid: GRUPO, fromMe: false, participant: MI_LID }, message, messageTimestamp: 1_800_000_000 } as WAMessage,
+      { yo: { id: LUIS.pn, lid: LUIS.lid }, original: async () => encuesta as never },
+    );
+    expect(r).toMatchObject({ hecho: { event: "message.reaction", data: { emoji: "🙏", reactor: MI_LID } } });
+  });
+
+  it("en un canal, sin el número de la publicación, lo dice en vez de fingir", async () => {
+    const { driver, fake } = await conectado(YO);
+    await expect(driver.react(LINE, parseAddress("120363000000000000@newsletter"), { id: "N1", fromMe: false }, "👍"))
+      .rejects.toMatchObject({ code: "validation_failed" });
+    expect(fake.sent).toHaveLength(0);
+  });
+
+  it("votar lleva la clave exacta de la encuesta y su secreto", async () => {
+    const { driver, fake } = await conectado(YO);
+    await driver.votePoll(LINE, grupo, { id: "ENC1", fromMe: false, raw: { raw: encuesta } }, ["Martes"]);
+    const { pollVote } = fake.sent.at(-1)!.content as {
+      pollVote: { key: Record<string, unknown>; selectedOptions: string[]; messageSecret: Uint8Array };
+    };
+    expect(pollVote.key).toMatchObject({ id: "ENC1", remoteJid: GRUPO, fromMe: false, participant: ANA.lid });
+    expect(pollVote.selectedOptions).toEqual(["Martes"]);
+    expect(Buffer.from(pollVote.messageSecret).equals(secreto)).toBe(true);
+  });
+
+  it("sin el original no hay secreto, y lo dice en vez de mandar un voto ilegible", async () => {
+    const { driver, fake } = await conectado(YO);
+    await expect(driver.votePoll(LINE, grupo, { id: "X", fromMe: false, raw: null }, ["Lunes"]))
+      .rejects.toMatchObject({ code: "validation_failed" });
+    expect(fake.sent).toHaveLength(0);
+  });
+
+  it("pedir otra vez uno que está saliendo espera a ese, no lo manda dos veces", async () => {
+    // Un vídeo grande que tarda, y la cola que lo da por perdido y lo reintenta.
+    const { driver, fake } = await conectado(YO);
+    const cmd = {
+      lineId: LINE, to: parseAddress(ANA.pn), clientMessageId: "doble", kind: "text" as const,
+      input: { to: ANA.pn, text: "una vez" },
+    };
+    const [a, b] = await Promise.all([driver.send(cmd), driver.send(cmd)]);
+    expect(b).toEqual(a);
+    expect(fake.sent).toHaveLength(1);
+  });
+
+  it("el «leído» de un grupo va a quien escribió cada mensaje", async () => {
+    const { driver, fake } = await conectado(YO);
+    await driver.markRead(LINE, grupo, [
+      { id: "A", fromMe: false, author: ANA.lid }, { id: "B", fromMe: false, author: LUIS.lid },
+    ]);
+    expect(fake.read).toEqual([[
+      { id: "A", remoteJid: GRUPO, fromMe: false, participant: ANA.lid },
+      { id: "B", remoteJid: GRUPO, fromMe: false, participant: LUIS.lid },
+    ]]);
+  });
+
+  it("responder lleva dentro la copia del citado y quién lo escribió", async () => {
+    /*
+     * WhatsApp no busca el original: enseña la copia que viaja en la respuesta.
+     * Iba vacía, y las respuestas del panel llegaban con la cita en blanco.
+     */
+    const { driver, fake } = await conectado(YO);
+    const citado = { key: { id: "Q1", remoteJid: GRUPO, fromMe: false, participant: ANA.lid }, message: { conversation: "¿lo tienes?" } };
+    await driver.send({
+      lineId: LINE, to: grupo, clientMessageId: "resp-1", kind: "text",
+      input: { to: GRUPO, text: "sí", replyTo: "Q1" }, quoted: { id: "Q1", fromMe: false, raw: { raw: citado } },
+    });
+    const { quoted } = fake.sent.at(-1)!.options as { quoted: WAMessage };
+    expect(quoted.key).toMatchObject({ id: "Q1", fromMe: false, participant: ANA.lid });
+    expect(quoted.message?.conversation).toBe("¿lo tienes?");
+  });
+
+  it("citar algo NUESTRO en un grupo por LID nos nombra por el LID", async () => {
+    // Baileys pone el teléfono, y en ese grupo ese teléfono no es de nadie.
+    const { driver, fake } = await conectado(YO);
+    fake.grupo = { addressingMode: "lid" } as never;
+    await driver.send({
+      lineId: LINE, to: grupo, clientMessageId: "resp-2", kind: "text",
+      input: { to: GRUPO, text: "eso", replyTo: "Q2" },
+      quoted: { id: "Q2", fromMe: true, raw: { raw: { key: { id: "Q2" }, message: { conversation: "lo mío" } } } },
+    });
+    const { quoted } = fake.sent.at(-1)!.options as { quoted: WAMessage };
+    expect(quoted.key).toMatchObject({ id: "Q2", participant: MI_LID });
+  });
+
+  it("los datos de un grupo no se piden en cada acción, y un cambio los olvida", async () => {
+    const { driver, fake } = await conectado(YO);
+    const reaccionar = () => driver.react(LINE, grupo, { id: "M", fromMe: true }, "👍");
+    for (let i = 0; i < 5; i++) await reaccionar();
+    expect(fake.consultasDeGrupo).toBe(1);
+    fake.emitRaw("group-participants.update", { id: GRUPO, action: "add", participants: [] });
+    await reaccionar();
+    expect(fake.consultasDeGrupo).toBe(2);
+  });
+});
+
+describe("acuses", () => {
+  const mio = (id: string, remoteJid: string) => ({ id, remoteJid, fromMe: true });
+
+  it("repetidos —uno por dispositivo y otra vez al reconectar— se cuentan una vez", async () => {
+    const { fake, eventos } = await conectado(YO);
+    const key = mio("M1", ANA.lid);
+    for (const status of [3, 3, 4, 3, 4]) fake.emitRaw("messages.update", [{ key, update: { status } }]);
+    // Y el mismo, que Baileys anuncia también por el otro evento.
+    fake.emitRaw("message-receipt.update", [{ key, receipt: { userJid: ANA.lid, readTimestamp: 1_800_000_000 } }]);
+    await reposo(eventos);
+    // Ni retroceden ni se repiten.
+    expect(datos(eventos, "message.receipt").map((d) => d["state"])).toEqual(["delivered", "read"]);
+  });
+
+  it("los de un grupo dicen de quién son, y cada persona cuenta por su lado", async () => {
+    const { fake, eventos } = await conectado(YO);
+    for (const quien of [ANA.lid, LUIS.lid]) {
+      fake.emitRaw("message-receipt.update", [{
+        key: { ...mio("M1", GRUPO), participant: quien }, receipt: { userJid: quien, receiptTimestamp: 1_800_000_000 },
+      }]);
+    }
+    await reposo(eventos);
+    expect(datos(eventos, "message.receipt")).toMatchObject([
+      { state: "delivered", participant: ANA.lid, at: 1_800_000_000_000 },
+      { state: "delivered", participant: LUIS.lid },
+    ]);
+  });
+
+  it("leer en el teléfono es otra cosa: vacía los no leídos, no acusa nada nuestro", async () => {
+    const { fake, eventos } = await conectado(YO);
+    // En un chat de dos: el mensaje es del otro y quien lee somos nosotros.
+    fake.emitRaw("messages.update", [
+      { key: { id: "A1", remoteJid: ANA.lid, fromMe: false }, update: { status: 4 } },
+      { key: { id: "A2", remoteJid: ANA.lid, fromMe: false }, update: { status: 4 } },
+    ]);
+    // En un grupo: el participante somos nosotros, por el LID.
+    fake.emitRaw("message-receipt.update", [{
+      key: { id: "G1", remoteJid: GRUPO, fromMe: true, participant: MI_LID },
+      receipt: { userJid: MI_LID, readTimestamp: 1_800_000_000 },
+    }]);
+    await reposo(eventos);
+    expect(datos(eventos, "message.receipt")).toEqual([]);
+    expect(datos(eventos, "chat.read")).toEqual([
+      { chat: ANA.lid, messageIds: ["A1", "A2"], desde: "telefono" },
+      { chat: GRUPO, messageIds: ["G1"], desde: "telefono" },
+    ]);
+  });
+
+  it("un envío rechazado dice por qué", async () => {
+    const { fake, eventos } = await conectado(YO);
+    fake.emitRaw("messages.update", [{
+      key: mio("M1", ANA.pn), update: { status: 0, messageStubParameters: ["463", "privacy"] },
+    }]);
+    await reposo(eventos);
+    expect(datos(eventos, "message.receipt")[0])
+      .toMatchObject({ state: "failed", reason: "WhatsApp lo rechazó (463): privacy" });
+  });
+
+  it("los de un estado no se cuentan", async () => {
+    const { fake, eventos } = await conectado(YO);
+    fake.emitRaw("message-receipt.update", [{
+      key: mio("E1", "status@broadcast"), receipt: { userJid: ANA.pn, readTimestamp: 1_800_000_000 },
+    }]);
+    await reposo(eventos);
+    expect(datos(eventos, "message.receipt")).toEqual([]);
+  });
+
+  it("lo escrito en el teléfono y ya entregado cuando nos llega trae su estado", async () => {
+    const { fake, eventos } = await conectado(YO);
+    fake.emitRaw("messages.upsert", { type: "append", messages: [{
+      key: mio("T1", ANA.lid), message: { conversation: "desde el móvil" }, status: 4, messageTimestamp: 1_800_000_000,
+    }] });
+    await reposo(eventos);
+    expect(datos(eventos, "message.sent")[0]).toMatchObject({ state: "read" });
+  });
+});
+
+describe("no leídos y cambios de un chat", () => {
+  const cambio = async (c: object) => {
+    const { fake, eventos } = await conectado(YO);
+    fake.emitRaw("chats.update", [{ id: ANA.lid, ...c }]);
+    await reposo(eventos);
+    return datos(eventos, "chat.updated");
+  };
+
+  it("un número positivo es cuántos sumar, no cuántos hay: los suma el motor", async () => {
+    // Llega uno por mensaje. Guardarlo tal cual dejaba el contador siempre en 1,
+    // y anunciarlo era una escritura y un aviso de más por cada mensaje.
+    expect(await cambio({ unreadCount: 1, conversationTimestamp: 1_800_000_000 })).toEqual([]);
+  });
+
+  it("cero es que se leyó, y -1 que se marcó como no leído", async () => {
+    expect(await cambio({ unreadCount: 0 })).toEqual([{ chat: ANA.lid, unreadCount: 0 }]);
+    expect(await cambio({ unreadCount: -1 })).toEqual([{ chat: ANA.lid, markedUnread: true }]);
+  });
+
+  it("solo se cuenta lo que cambió", async () => {
+    expect(await cambio({ pinned: null })).toEqual([{ chat: ANA.lid, pinned: false }]);
+    expect(await cambio({ ephemeralExpiration: 86400 })).toEqual([{ chat: ANA.lid, ephemeral: 86400 }]);
+  });
+});
+
+describe("al apagar", () => {
+  it("deja de recibir y acaba lo que tenía a medias antes de guardar", async () => {
+    // Uno que llegara mientras se cierra la base consta en WhatsApp como
+    // entregado, y aquí no estaría.
+    const { driver, fake, eventos } = await conectado(YO);
+    let ingeridos = 0;
+    driver.subscribe(async (e) => {
+      if (e.event !== "message.received") return;
+      await new Promise((r) => setTimeout(r, 30));
+      ingeridos++;
+    });
+    const mensaje = (id: string) => ({
+      key: { id, remoteJid: ANA.lid, fromMe: false }, message: { conversation: id }, messageTimestamp: 1_800_000_000,
+    });
+    fake.emitRaw("messages.upsert", { type: "notify", messages: [mensaje("A"), mensaje("B")] });
+    await driver.flush();
+    expect(ingeridos).toBe(2);
+
+    fake.emitRaw("messages.upsert", { type: "notify", messages: [mensaje("C")] });
+    await reposo(eventos);
+    expect(ingeridos).toBe(2);
+    // Y no es una desconexión: no hay que avisar a nadie.
+    expect(eventos.some((e) => e.event === "session.disconnected")).toBe(false);
+  });
+});
+
+describe("lo que no ha cambiado no se cuenta", () => {
+  it("el mismo contacto con cada mensaje suyo es un solo aviso", async () => {
+    const { fake, eventos } = await conectado(YO);
+    for (let i = 0; i < 5; i++) fake.emitRaw("contacts.update", [{ id: ANA.lid, notify: "Ana" }]);
+    await reposo(eventos);
+    expect(datos(eventos, "contact.updated")).toHaveLength(1);
+    fake.emitRaw("contacts.update", [{ id: ANA.lid, notify: "Ana María" }]);
+    // Una foto nueva solo dice «cambió»: esa sí se cuenta cada vez.
+    fake.emitRaw("contacts.update", [{ id: ANA.lid, imgUrl: "changed" }]);
+    fake.emitRaw("contacts.update", [{ id: ANA.lid, imgUrl: "changed" }]);
+    await reposo(eventos);
+    expect(datos(eventos, "contact.updated")).toHaveLength(4);
+  });
+});
+
+describe("el historial corrige lo que se perdió", () => {
+  it("las reacciones y los votos de mensajes viejos se entregan como están ahora", async () => {
+    const recibidas: MessageSnapshot[] = [];
+    const { fake, eventos } = await conectado(YO, {
+      reconcile: async (fotos) => { recibidas.push(...fotos); },
+    });
+    fake.emitRaw("messaging-history.set", { chats: [], contacts: [], messages: [
+      { key: { id: "V1", remoteJid: GRUPO, participant: ANA.lid }, message: { conversation: "viejo" }, messageTimestamp: 1,
+        reactions: [{ key: { participant: LUIS.lid }, text: "👍", senderTimestampMs: 5 }] },
+      { key: { id: "V2", remoteJid: GRUPO, participant: ANA.lid }, message: { conversation: "sin nada" }, messageTimestamp: 1 },
+    ] });
+    await reposo(eventos);
+    expect(recibidas).toEqual([{
+      id: "V1", chat: GRUPO, reactions: [{ reactor: LUIS.lid, fromMe: false, emoji: "👍", at: 5 }],
+    }]);
+    // Y los mensajes del volcado siguen sin ingerirse como si fueran nuevos.
+    expect(eventos.some((e) => e.event.startsWith("message."))).toBe(false);
+  });
+});
+
+describe("reintentos que pide el destinatario", () => {
+  const enviado = {
+    key: { id: "3EB0MIO", remoteJid: ANA.pn, fromMe: true },
+    message: { conversation: "hola", messageContextInfo: { messageSecret: secreto.toString("base64") } },
+  };
+  const recibido = { key: { id: "SUYO", remoteJid: ANA.pn, fromMe: false }, message: { conversation: "secreto de Ana" } };
+  type Pedir = (k: { id: string; remoteJid: string; fromMe: boolean }) => Promise<proto.IMessage | undefined>;
+
+  it("se sirve de lo guardado, así que vale también lo de antes de reiniciar", async () => {
+    /*
+     * Cuando un dispositivo no consigue descifrar un mensaje pide un
+     * REINTENTO, y Baileys nos lo reclama por `getMessage`. Solo se tenía lo
+     * enviado por este proceso: a quien pedía algo anterior se le quedaba
+     * «esperando el mensaje» para siempre.
+     */
+    const { opciones } = await conectado(YO, conGuardados(enviado, recibido));
+    const pedir = opciones["getMessage"] as Pedir;
+    const m = await pedir({ id: "3EB0MIO", remoteJid: "51900111222:12@s.whatsapp.net", fromMe: true });
+    expect(m?.conversation).toBe("hola");
+    // Como bytes otra vez: en base64 el secreto no serviría.
+    expect(Buffer.from(getMessageSecret(m)!).equals(secreto)).toBe(true);
+  });
+
+  it("no se le da a nadie un mensaje de otra conversación ni uno que no es nuestro", async () => {
+    // La petición la puede fabricar cualquiera: basta con saber el identificador.
+    const { opciones } = await conectado(YO, conGuardados(enviado, recibido));
+    const pedir = opciones["getMessage"] as Pedir;
+    expect(await pedir({ id: "3EB0MIO", remoteJid: LUIS.pn, fromMe: true })).toBeUndefined();
+    expect(await pedir({ id: "SUYO", remoteJid: ANA.pn, fromMe: true })).toBeUndefined();
+    expect(await pedir({ id: "NO-ESTA", remoteJid: ANA.pn, fromMe: true })).toBeUndefined();
+  });
+});
+
+describe("credenciales clave a clave", () => {
+  async function conClaves(credsDebounceMs = 5) {
+    const fake = createFakeSocket(YO);
+    let auth: { keys: { set(d: Record<string, Record<string, unknown>>): Promise<void> } } | null = null;
+    const guardados: { credentials: Uint8Array | null; keys: readonly { type: string; id: string }[] }[] = [];
+    let fallar = 0;
+    const driver = new BaileysDriver({
+      makeSocket: (o) => { auth = o.auth as never; return fake.socket; },
+      fetchVersion: (async () => ({ version: [2, 3000, 1] })) as never,
+      linkWaitMs: 0, credsDebounceMs, logger: MUDO,
+    });
+    await driver.connect({
+      lineId: LINE, credentials: null, config: {},
+      saveCredentials: async () => { throw new Error("no debería guardarse entera"); },
+      credentialKeys: { saved: [], save: async (c) => {
+        if (fallar > 0) { fallar--; throw new Error("la base no responde"); }
+        guardados.push(c);
+      } },
+    });
+    fake.emitConnection({ connection: "open" });
+    return { driver, auth: auth!, guardados, fallarVeces: (n: number) => { fallar = n; } };
+  }
+
+  it("cada guardado lleva solo las claves que cambiaron", async () => {
+    const { auth, guardados } = await conClaves();
+    await auth.keys.set({ session: { a: Buffer.from([1]), b: Buffer.from([2]) } });
+    await reposo(guardados, 15);
+    await auth.keys.set({ session: { b: Buffer.from([3]) } });
+    await reposo(guardados, 15);
+    expect(guardados.map((g) => g.keys.map((k) => k.id))).toEqual([["a", "b"], ["b"]]);
+    expect(guardados[0]!.credentials).not.toBeNull();
+    expect(guardados[1]!.credentials).toBeNull();
+  });
+
+  it("enseñar un QR que nadie escanea no guarda nada", async () => {
+    const { driver, guardados } = await conClaves();
+    await driver.disconnect(LINE);
+    expect(guardados).toEqual([]);
+  });
+
+  it("si la base falla, lo que no se guardó se guarda después", async () => {
+    const { auth, guardados, fallarVeces } = await conClaves();
+    fallarVeces(2);
+    await auth.keys.set({ session: { a: Buffer.from([1]) } });
+    await reposo(guardados, 30);
+    expect(guardados.map((g) => g.keys.map((k) => k.id))).toEqual([["a"]]);
+  });
+});
+
+const MUDO = {
+  level: "silent", trace: () => {}, debug: () => {}, info: () => {}, warn: () => {}, error: () => {},
+  child: () => MUDO,
+};

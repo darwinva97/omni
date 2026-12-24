@@ -1,4 +1,4 @@
-import type { EventEnvelope } from "@omni/shared";
+import { Memoria, type EventEnvelope } from "@omni/shared";
 import {
   BaileysDriver, CloudDriver, EmailDriver, SandboxDriver, TelegramDriver,
   WhatsappWebDriver, comprobarOpcionales, type ChannelDriver,
@@ -10,10 +10,12 @@ import { WebhookDispatcher, type DeliveryRecord, type WebhookEndpoint } from "@o
 import {
   MemoryBus, MemoryJobQueue, MemoryKv,
   PostgresBus, PostgresJobQueue, PostgresKv,
-  ensurePlatformSchema,
+  ensurePlatformSchema, limpiarPlataforma,
   type Bus, type JobQueue, type Kv, type Subscription,
 } from "@omni/platform";
-import { createDatabase, migrate, webhookDeliveryTable, webhookEndpointTable, type DbHandle } from "@omni/db";
+import {
+  createDatabase, migrate, runMaintenance, webhookDeliveryTable, webhookEndpointTable, type DbHandle,
+} from "@omni/db";
 import { EngineRuntime, SecretBox } from "@omni/engine";
 import { LocalStorage, S3Storage, type Storage } from "@omni/storage";
 import { PluginRegistry } from "./plugins/registry.js";
@@ -22,6 +24,9 @@ import { Automatizaciones } from "./crm/automatizaciones.js";
 import { hostApiPara } from "./plugins/api.js";
 import { and, eq, or, isNull } from "drizzle-orm";
 import type { Config } from "./config.js";
+
+/** Cada cuánto se hace el mantenimiento cuando lo hace la API. */
+const MANTENIMIENTO_CADA_MS = 6 * 3600_000;
 
 /** Versión del anfitrión, contra la que se valida `minHostVersion`. */
 export const HOST_VERSION = "0.1.0";
@@ -40,6 +45,8 @@ export interface Container {
   readonly plugins: PluginRegistry;
   readonly conversaciones: Conversaciones;
   readonly automatizaciones: Automatizaciones;
+  /** Alguien cambió los webhooks: el siguiente evento ya sale según lo nuevo. */
+  olvidarWebhooks(): void;
   shutdown(): Promise<void>;
 }
 
@@ -66,10 +73,14 @@ export async function buildContainer(config: Config, opts: BuildOptions = {}): P
   const useMemory = opts.inMemoryPlatform === true;
   const queue: JobQueue = useMemory ? new MemoryJobQueue() : new PostgresJobQueue(dbh.sql);
   const kv: Kv = useMemory ? new MemoryKv() : new PostgresKv(dbh.sql);
-  const bus: Bus = useMemory ? new MemoryBus() : new PostgresBus(createDatabase(config.DATABASE_URL, { max: 2 }).sql);
+  // Con su propia conexión: un `LISTEN` la ocupa mientras dure.
+  const busDb = !useMemory && config.EVENT_BUS === "postgres" ? createDatabase(config.DATABASE_URL, { max: 2 }) : null;
+  const bus: Bus = busDb ? new PostgresBus(busDb.sql) : new MemoryBus();
 
+  // Se preguntaba a la base con cada evento, y no cambian casi nunca.
+  const receptores = new Memoria<readonly WebhookEndpoint[]>({ maximo: 1000, vidaMs: 5_000 });
   const dispatcher = new WebhookDispatcher(queue, {
-    endpointsFor: async (orgId, lineId): Promise<readonly WebhookEndpoint[]> => {
+    endpointsFor: (orgId, lineId) => receptores.de(`${orgId}|${lineId}`, async () => {
       const rows = await dbh.db
         .select()
         .from(webhookEndpointTable)
@@ -88,7 +99,7 @@ export async function buildContainer(config: Config, opts: BuildOptions = {}): P
         maxAttempts: r.maxAttempts, timeoutMs: r.timeoutMs,
         filter: (r.filter ?? null) as WebhookEndpoint["filter"],
       }));
-    },
+    }),
     recordDelivery: async (rec: DeliveryRecord): Promise<void> => {
       await dbh.db.insert(webhookDeliveryTable).values({
         id: crypto.randomUUID(), endpointId: rec.endpointId, orgId: rec.orgId,
@@ -255,8 +266,10 @@ export async function buildContainer(config: Config, opts: BuildOptions = {}): P
   });
 
   runtime.onEvent(async (envelope) => {
-    await anotarConversacion(conversaciones, envelope).catch(() => {});
-    await automatizaciones.despachar(envelope).catch(() => {});
+    await anotarConversacion(conversaciones, envelope).catch((e: unknown) => {
+      console.error("no se pudo anotar un mensaje en su conversación", { lineId: envelope.lineId, err: String(e) });
+    });
+    await automatizaciones.despachar(envelope);
   });
 
   /*
@@ -282,7 +295,22 @@ export async function buildContainer(config: Config, opts: BuildOptions = {}): P
   }
 
   const workers: Subscription[] = [];
-  if (config.RUN_WORKERS_IN_API) workers.push(dispatcher.startWorker());
+  if (config.RUN_WORKERS_IN_API) {
+    workers.push(dispatcher.startWorker());
+    /*
+     * El mantenimiento también. Vivía solo en el trabajador, y en un despliegue
+     * de un proceso no lo hacía nadie: ni las particiones de los meses que
+     * vienen, ni limpiar las entregas viejas.
+     */
+    const mantener = (): void => {
+      void Promise.all([runMaintenance(dbh.db), limpiarPlataforma(dbh.sql)]).catch((e: unknown) => {
+        console.error("mantenimiento falló:", e instanceof Error ? e.message : String(e));
+      });
+    };
+    mantener();
+    const reloj = setInterval(mantener, MANTENIMIENTO_CADA_MS);
+    workers.push({ stop: async () => { clearInterval(reloj); } });
+  }
 
   // Reanudar las líneas ANTES de aceptar tráfico: si no, los primeros envíos
   // tras un despliegue fallan porque su línea todavía no está conectada.
@@ -292,20 +320,25 @@ export async function buildContainer(config: Config, opts: BuildOptions = {}): P
     for (const f of failed) console.warn(`no se pudo reanudar "${f.lineId}": ${f.reason}`);
   }
 
-  // Una vez por arranque, en segundo plano: no retrasa el servicio.
-  void runtime.repararStickersConAudio()
-    .then((n) => { if (n > 0) console.log(`stickers con audio reparados: ${n}`); })
-    .catch((e: unknown) => console.warn("no se pudieron reparar los stickers con audio", e));
+  // En segundo plano: no retrasa el servicio. Solo hace algo la primera vez que
+  // arranca una versión que sabe leer mensajes que la anterior no entendía.
+  void runtime.releerIncompatibles()
+    .then(({ leidos, ocultos }) => {
+      if (leidos + ocultos > 0) console.log(`mensajes no compatibles releídos: ${leidos}; no eran mensajes: ${ocultos}`);
+    })
+    .catch((e: unknown) => console.warn("no se pudieron releer los mensajes no compatibles", e));
 
   return {
     config, dbh, queue, kv, bus, runtime, dispatcher, sandbox, storage, drivers, plugins,
     conversaciones, automatizaciones,
+    olvidarWebhooks: () => { receptores.olvidarTodo(); },
     shutdown: async () => {
       await plugins.detenerTodos().catch(() => {});
       await Promise.all(workers.map((w) => w.stop().catch(() => {})));
       await runtime.stop();
       await queue.close().catch(() => {});
       await bus.close().catch(() => {});
+      await busDb?.close().catch(() => {});
       await dbh.close().catch(() => {});
     },
   };

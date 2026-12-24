@@ -57,6 +57,26 @@ describe("filtro de webhooks", () => {
     expect(passesFilter({ senderIn: ["51900000000@s.whatsapp.net"] }, enGrupo)).toBe(false);
   });
 
+  it("vale el teléfono de alguien aunque WhatsApp lo nombre por su LID", () => {
+    // Quien configura el filtro pone el número que conoce. El mensaje venía por
+    // el LID, no coincidía, y el webhook no salía nunca.
+    const porLid = envelope({
+      key: { id: "m4", remoteJid: "2000001@lid", remoteJidAlt: "51999000111@s.whatsapp.net", fromMe: false },
+      kind: "text", text: "hola",
+    });
+    const deSiempre = envelope({ key: { id: "m5", remoteJid: "2000001@lid" }, chatId: "51999000111@s.whatsapp.net" });
+    for (const e of [porLid, deSiempre]) {
+      expect(passesFilter({ chatIn: ["51999000111@s.whatsapp.net"] }, e)).toBe(true);
+      expect(passesFilter({ chatNotIn: ["51999000111@s.whatsapp.net"] }, e)).toBe(false);
+      expect(passesFilter({ senderIn: ["51999000111@s.whatsapp.net"] }, e)).toBe(true);
+    }
+    const enGrupoPorLid = envelope({
+      key: { id: "m6", remoteJid: "12036-9@g.us", participant: "2000001@lid", participantAlt: "51999000111@s.whatsapp.net" },
+    });
+    expect(passesFilter({ senderIn: ["51999000111@s.whatsapp.net"] }, enGrupoPorLid)).toBe(true);
+    expect(passesFilter({ senderIn: ["12036-9@g.us"] }, enGrupoPorLid)).toBe(false);
+  });
+
   it("permite excluir chats concretos", () => {
     expect(passesFilter({ chatNotIn: ["12036-9@g.us"] }, enGrupo)).toBe(false);
     expect(passesFilter({ chatNotIn: ["12036-9@g.us"] }, entrante)).toBe(true);

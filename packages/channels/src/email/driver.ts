@@ -346,7 +346,6 @@ export class EmailDriver extends EventEmitterBase implements ChannelDriver {
       ...(m.envelope?.inReplyTo ? { inReplyTo: m.envelope.inReplyTo } : {}),
     };
     await this.emit("message.received", line.orgId, lineId, payload);
-    await this.emit("message.upsert", line.orgId, lineId, payload);
     return true;
   }
 }

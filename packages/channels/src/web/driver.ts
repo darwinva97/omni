@@ -8,7 +8,7 @@ import {
   EventEmitterBase,
   type ChannelDriver, type ConnectRequest, type ConnectResult,
   type ContactProfile, type DownloadedMedia, type ForwardSource, type GroupMetadata,
-  type GroupPatch, type LineStatus, type NetworkLabel, type OutboundCommand, type SendReceipt,
+  type GroupPatch, type LineStatus, type MessageTarget, type NetworkLabel, type OutboundCommand, type SendReceipt,
 } from "../port.js";
 import { ObjectStorageSessionStore } from "./session-store.js";
 
@@ -205,6 +205,35 @@ export class WhatsappWebDriver extends EventEmitterBase implements ChannelDriver
       });
     }) as never);
 
+    /*
+     * Las reacciones y los votos de los demás. No se escuchaban: por este
+     * transporte se podía reaccionar, y nadie veía lo que reaccionaban los otros.
+     */
+    cliente.on("message_reaction", ((r: WebReaction) => {
+      const propia = r.id?.fromMe ?? false;
+      const de = tryParseAddress(r.senderId ?? "")?.value;
+      if (!r.msgId?._serialized || (!de && !propia)) return;
+      void this.emit("message.reaction", line.orgId, lineId, {
+        key: {
+          id: r.msgId._serialized, remoteJid: direccionDe(r.msgId.remote), fromMe: r.msgId.fromMe ?? false,
+        },
+        emoji: r.reaction ?? "", fromMe: propia, ...(de ? { reactor: de } : {}),
+        at: (r.timestamp ?? 0) * 1000 || Date.now(),
+      });
+    }) as never);
+
+    cliente.on("vote_update", ((v: WebVote) => {
+      const id = v.parentMsgKey?._serialized ?? v.parentMessage?.id?._serialized;
+      const de = tryParseAddress(v.voter ?? "")?.value;
+      if (!id || !de) return;
+      void this.emit("poll.vote", line.orgId, lineId, {
+        key: { id, remoteJid: direccionDe(v.parentMsgKey?.remote), fromMe: v.parentMsgKey?.fromMe ?? false },
+        poll: { id }, voter: de, fromMe: de === tryParseAddress(cliente.info?.wid?._serialized ?? "")?.value,
+        selected: (v.selectedOptions ?? []).flatMap((o) => o.name ?? []),
+        at: v.interractedAtTs ?? Date.now(),
+      });
+    }) as never);
+
     cliente.on("message_revoke_everyone", ((m: WebMessage) => {
       void this.emit("message.deleted", line.orgId, lineId, {
         key: { id: m.id?._serialized ?? "", remoteJid: m.from ?? "", fromMe: m.fromMe ?? false },
@@ -235,7 +264,6 @@ export class WhatsappWebDriver extends EventEmitterBase implements ChannelDriver
       raw: m,
     };
     await this.emit(propio ? "message.sent" : "message.received", line.orgId, lineId, payload);
-    await this.emit("message.upsert", line.orgId, lineId, payload);
   }
 
   // ---------------------------------------------------------------- estado
@@ -293,9 +321,9 @@ export class WhatsappWebDriver extends EventEmitterBase implements ChannelDriver
 
   // ---------------------------------------------------------------- opcionales
 
-  async react(lineId: LineId, chat: Address, providerMessageId: string, emoji: string): Promise<void> {
+  async react(lineId: LineId, chat: Address, target: MessageTarget, emoji: string): Promise<void> {
     const { cliente } = this.#require(lineId);
-    const mensaje = await this.#buscarMensaje(cliente, chat, providerMessageId);
+    const mensaje = await this.#buscarMensaje(cliente, chat, target.id);
     await (mensaje as { react: (e: string) => Promise<void> }).react(emoji);
   }
 
@@ -320,7 +348,7 @@ export class WhatsappWebDriver extends EventEmitterBase implements ChannelDriver
    * propósito —y se dice aquí, porque un cliente que espere precisión por
    * mensaje merece saber que no la tiene.
    */
-  async markRead(lineId: LineId, chat: Address, _providerMessageIds: readonly string[]): Promise<void> {
+  async markRead(lineId: LineId, chat: Address, _targets: readonly MessageTarget[]): Promise<void> {
     const { cliente } = this.#require(lineId);
     const c = (await cliente.getChatById(toWebId(chat))) as { sendSeen: () => Promise<void> };
     await c.sendSeen();
@@ -632,6 +660,27 @@ interface WebMessage {
   timestamp?: number;
   notifyName?: string;
 }
+
+/** Una clave de whatsapp-web.js. `remote` es texto o un objeto, según la versión. */
+interface WebKey { _serialized?: string; fromMe?: boolean; remote?: string | { _serialized?: string } }
+
+interface WebReaction {
+  id?: WebKey; msgId?: WebKey; reaction?: string; senderId?: string;
+  /** En segundos. */
+  timestamp?: number;
+}
+
+interface WebVote {
+  voter?: string; parentMsgKey?: WebKey; parentMessage?: WebMessage;
+  selectedOptions?: { name?: string }[];
+  /** En milisegundos. La errata es de la librería. */
+  interractedAtTs?: number;
+}
+
+const direccionDe = (r: WebKey["remote"]): string => {
+  const cruda = typeof r === "string" ? r : r?._serialized ?? "";
+  return tryParseAddress(cruda)?.value ?? cruda;
+};
 
 interface WebChat {
   id?: { _serialized: string };

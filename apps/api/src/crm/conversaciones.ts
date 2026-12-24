@@ -3,6 +3,14 @@ import { conversationTable, type Database } from "@omni/db";
 
 export type Conversacion = typeof conversationTable.$inferSelect;
 
+/**
+ * Cada cuánto se apunta la hora del último mensaje, como mucho.
+ *
+ * Es solo por lo que se ordena la bandeja, y va en un índice: con cada mensaje
+ * de una ráfaga se reescribía la fila y el índice para moverla unos segundos.
+ */
+const HORA_CADA_MS = 10_000;
+
 /** Lo que se puede cambiar de una conversación, a mano o por una regla. */
 export interface CambioDeConversacion {
   readonly status?: Conversacion["status"];
@@ -109,12 +117,15 @@ export class Conversaciones {
   ): Promise<Conversacion | null> {
     const viva = await this.viva(lineId, chatId);
     if (viva) {
-      await this.anotarMensaje(viva.id, cuando, fromMe);
+      const reabre = !fromMe && (viva.status === "pending" || viva.status === "snoozed");
+      const primeraRespuesta = fromMe && viva.firstReplyAt === null;
+      if (reabre || primeraRespuesta
+        || cuando.getTime() - (viva.lastMessageAt?.getTime() ?? 0) >= HORA_CADA_MS) {
+        await this.anotarMensaje(viva.id, cuando, fromMe);
+      }
       // Solo se avisa si CAMBIÓ algo que se ve: un aviso por mensaje sería
       // ruido, y la lista ya se entera de los mensajes por su propio evento.
-      if (!fromMe && (viva.status === "pending" || viva.status === "snoozed")) {
-        await this.#publicar({ ...viva, status: "open", lastMessageAt: cuando }).catch(() => {});
-      }
+      if (reabre) await this.#publicar({ ...viva, status: "open", lastMessageAt: cuando }).catch(() => {});
       return viva;
     }
 
@@ -142,7 +153,11 @@ export class Conversaciones {
       .set({
         lastMessageAt: cuando,
         updatedAt: new Date(),
-        ...(fromMe ? { firstReplyAt: sql`coalesce(${conversationTable.firstReplyAt}, ${cuando})` } : {}),
+        // Con la columna detrás: un `Date` a secas llega a Postgres con el formato
+        // de JavaScript, que no entiende, y no se apuntaba ninguna respuesta.
+        ...(fromMe ? {
+          firstReplyAt: sql`coalesce(${conversationTable.firstReplyAt}, ${sql.param(cuando, conversationTable.firstReplyAt)})`,
+        } : {}),
         /*
          * Un mensaje entrante reabre lo que estaba durmiendo o en espera. Si
          * no, la conversación seguiría fuera de la bandeja mientras el cliente

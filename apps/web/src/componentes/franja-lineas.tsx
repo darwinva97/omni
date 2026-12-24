@@ -1,9 +1,9 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useEventos } from "@/lib/eventos";
+import { AL_DIA, useEventos } from "@/lib/eventos";
 import { avisar, usePreferencias } from "@/lib/notificaciones";
 import {
   caidaDe, estadoTrasEvento, textoDeCaida, type LineaVigilada,
@@ -40,7 +40,7 @@ export function FranjaDeLineas() {
   // Los avisos pendientes de cada línea: se cancelan si vuelve antes.
   const pendientes = useRef(new Map<string, ReturnType<typeof setTimeout>>());
 
-  useEffect(() => {
+  const pedirLineas = useCallback((): (() => void) => {
     let vivo = true;
     void fetch("/api/omni/v1/lines")
       .then(async (r) => (r.ok ? ((await r.json()) as { data: LineaVigilada[] }).data : null))
@@ -48,6 +48,7 @@ export function FranjaDeLineas() {
       .catch(() => {});
     return () => { vivo = false; };
   }, []);
+  useEffect(() => pedirLineas(), [pedirLineas]);
 
   // Las preferencias se leen al avisar, no al suscribirse: cambiarlas no
   // tiene que reabrir nada.
@@ -61,6 +62,8 @@ export function FranjaDeLineas() {
   useEffect(() => { lineasRef.current = lineas; }, [lineas]);
 
   useEffect(() => suscribir((evento, data, lineId) => {
+    // Mientras no se escuchaba, una línea pudo caerse o volver sin que se viera.
+    if (evento === AL_DIA) { pedirLineas(); return; }
     const estado = estadoTrasEvento(evento, data);
     const antes = lineasRef.current?.find((l) => l.id === lineId);
     if (!estado || !antes) return;
@@ -89,7 +92,7 @@ export function FranjaDeLineas() {
         });
       }, ESPERA_AVISO_MS));
     }
-  }), [suscribir, router]);
+  }), [suscribir, router, pedirLineas]);
 
   useEffect(() => () => {
     for (const t of pendientes.current.values()) clearTimeout(t);

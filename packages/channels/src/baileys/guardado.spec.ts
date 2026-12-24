@@ -2,6 +2,10 @@ import { describe, it, expect } from "vitest";
 import { GuardadoAgrupado } from "./guardado.js";
 
 const esperar = (ms: number) => new Promise((r) => setTimeout(r, ms));
+/** Un plazo fijo falla en cuanto la máquina va cargada: se espera al hecho, con tope. */
+const hasta = async (cond: () => boolean): Promise<void> => {
+  for (let i = 0; i < 400 && !cond(); i++) await esperar(5);
+};
 
 /** Un guardado lento que apunta cuántos van en vuelo a la vez y qué guardó. */
 function guardadoLento(ms: number, estado: { valor: number }) {
@@ -31,7 +35,8 @@ describe("guardado agrupado de credenciales", () => {
       estado.valor = i;
       g.marcar();
     }
-    await esperar(80);
+    await hasta(() => r.guardados.length > 0);
+    await esperar(40);
 
     expect(r.guardados).toEqual([500]);
   });
@@ -73,7 +78,7 @@ describe("guardado agrupado de credenciales", () => {
     const g = new GuardadoAgrupado(guardar, 0, () => {});
 
     g.marcar();
-    await esperar(5); // la primera ya va en vuelo con el valor 1
+    await hasta(() => r.enVuelo > 0); // la primera ya va en vuelo con el valor 1
     estado.valor = 2;
     g.marcar();
     await g.vaciar();
@@ -89,7 +94,7 @@ describe("guardado agrupado de credenciales", () => {
     const g = new GuardadoAgrupado(guardar, 5, (e) => fallos.push(e));
 
     g.marcar();
-    await esperar(80);
+    await hasta(() => r.guardados.length > 0);
 
     expect(fallos).toHaveLength(2);
     expect(r.guardados).toEqual([3]);

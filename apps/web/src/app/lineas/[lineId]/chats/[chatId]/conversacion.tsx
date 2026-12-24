@@ -3,10 +3,13 @@
 import {
   useCallback, useEffect, useLayoutEffect, useOptimistic, useRef, useState, startTransition,
 } from "react";
-import type { Chat, Cita as CitaDe, ContactoCompartido, Llamada, Medio as TipoMedio, Mensaje } from "@/lib/api";
+import type { Chat, Cita as CitaDe, Mensaje } from "@/lib/api";
 import { perdida, textoDeLlamada } from "@/lib/llamadas";
-import { useEventos } from "@/lib/eventos";
-import { conNombres, diaDeSeparador, hora, nombresDeContactos, trozosConMenciones } from "@/lib/formato";
+import { AL_DIA, useEventos } from "@/lib/eventos";
+import {
+  aplicarAlHilo, citaDeMensaje, conEnviado, conMiReaccion, conMiVoto, ponerAlDia,
+} from "@/lib/hilo";
+import { diaDeSeparador, hora, trozosConMenciones } from "@/lib/formato";
 import { partirEnlaces } from "@/lib/enlaces";
 import { Acuse, Avatar } from "@/componentes/piezas";
 import { tonoDe } from "@/lib/formato";
@@ -33,6 +36,7 @@ import { Reenviar } from "@/componentes/reenviar";
 import Link from "next/link";
 import { Menu, useMenu, type OpcionMenu } from "@/componentes/menu";
 import { Reacciones, Stickers } from "@/componentes/stickers";
+import { ReaccionesDeMensaje } from "@/componentes/reacciones";
 import {
   agregarAdjuntos, ETIQUETAS, ficherosPegados, MAX_ADJUNTOS, type Adjunto, type CampoDeMedio,
 } from "@/lib/adjuntar";
@@ -94,31 +98,6 @@ function IconoDeCita({ kind, ptt }: { kind: string; ptt: boolean }) {
   }
 }
 
-/** De un mensaje del hilo a la cita que lo representa. */
-function citaDeMensaje(m: Mensaje): CitaDe {
-  return {
-    id: m.providerMessageId ?? m.id,
-    fromMe: m.fromMe,
-    senderName: m.senderName ?? null,
-    kind: m.kind,
-    /*
-     * La cita es texto plano: las menciones van ya con su nombre. El mensaje
-     * del hilo trae «@120413787029685» en el texto y a quién es aparte; sin
-     * esto la burbuja decía «@Luisin» y su cita, debajo, el número.
-     */
-    body: m.contacts?.length
-      ? nombresDeContactos(m.contacts)
-      : m.body && m.mentions?.length
-        ? conNombres(m.body, Object.fromEntries(m.mentions.map((x) => [x.token, x.name])))
-        : m.body,
-    // Solo lo que es imagen se cita con imagen: la URL de un audio en una
-    // `<img>` es una imagen rota.
-    thumbUrl: m.kind === "image" || m.kind === "sticker" ? m.media?.url ?? null : null,
-    fileName: m.media?.fileName ?? null,
-    disponible: true,
-  };
-}
-
 /**
  * Cuánto se puede editar un mensaje propio: lo que deja WhatsApp.
  *
@@ -177,7 +156,9 @@ export function Conversacion({
   iniciales: Mensaje[];
   /** Un mensaje al que ir nada más abrir: viene de buscar en todos los chats. */
   irA?: { id: string; timestamp: string } | null;
-  enviar: (texto: string, replyTo?: string, mentions?: string[]) => Promise<Mensaje | null>;
+  enviar: (
+    texto: string, clientMessageId: string, replyTo?: string, mentions?: string[],
+  ) => Promise<Mensaje | null>;
   enviarMedio: (
     campo: string, storageKey: string, pie: string, fileName: string,
     extra?: Record<string, unknown>,
@@ -222,259 +203,105 @@ export function Conversacion({
   useEffect(() => {
     setMensajes(iniciales); setFicha(false); setBuscando(false);
     setVentana(false); setHayNuevos(false);
+    ventanaRef.current = false;
   }, [iniciales]);
 
   /*
-   * Abrir una conversación la marca como leída.
+   * Lo que se está mirando, está leído.
    *
-   * Es lo que hace cualquier cliente de mensajería, y sin ello el globo de no
-   * leídos se quedaba puesto mientras uno está leyendo justo esa conversación.
-   * Se avisa a la lista por el mismo socket que ya escucha, para que el
-   * contador baje sin recargar.
+   * Al abrir la conversación, y también lo que llega mientras se mira: antes
+   * solo al abrirla, y quien escribía veía sus mensajes sin leer aunque se le
+   * estuviera contestando. Con la pestaña detrás no: nadie lo ha visto, y se
+   * marca al volver. Repetirlo no cuesta: el servidor solo manda el «leído» de
+   * lo que esté pendiente.
    */
-  useEffect(() => {
+  const leer = useCallback(() => {
+    if (document.visibilityState !== "visible" || !document.hasFocus()) return;
     void fetch(`/api/omni/v1/lines/${lineId}/chats/${encodeURIComponent(chat)}/read`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: "{}",
     }).catch(() => {});
   }, [lineId, chat]);
+  // Agrupado: una ráfaga de diez mensajes es una petición, no diez.
+  const lecturaPendiente = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const leerPronto = useCallback(() => {
+    if (lecturaPendiente.current) clearTimeout(lecturaPendiente.current);
+    lecturaPendiente.current = setTimeout(leer, 400);
+  }, [leer]);
+  useEffect(() => {
+    leerPronto();
+    window.addEventListener("focus", leerPronto);
+    document.addEventListener("visibilitychange", leerPronto);
+    return () => {
+      if (lecturaPendiente.current) clearTimeout(lecturaPendiente.current);
+      window.removeEventListener("focus", leerPronto);
+      document.removeEventListener("visibilitychange", leerPronto);
+    };
+  }, [leerPronto]);
 
-  // Lo escrito aparece al instante. Esperar al servidor para pintar lo que
-  // acabas de escribir se siente roto aunque tarde 200 ms.
+  /*
+   * Lo escrito aparece al instante. Esperar al servidor para pintar lo que
+   * acabas de escribir se siente roto aunque tarde 200 ms.
+   *
+   * Lleva ya el identificador con el que se va a guardar: si el eco llega antes
+   * que la respuesta, es el mismo mensaje y no se ve dos veces.
+   */
   const [conPendientes, anadirPendiente] = useOptimistic(
     mensajes,
-    (actuales: Mensaje[], texto: string) => [
-      ...actuales,
-      {
-        id: `pendiente-${texto}`, providerMessageId: null, fromMe: true,
+    (actuales: Mensaje[], { texto, clientMessageId }: { texto: string; clientMessageId: string }) =>
+      conEnviado(actuales, {
+        id: `m-${clientMessageId}`, providerMessageId: null, clientMessageId, fromMe: true,
         kind: "text", body: texto, state: "enviando",
         timestamp: new Date().toISOString(),
-      },
-    ],
+      }),
   );
 
   /*
-   * Una llamada de esta conversación: su entrada nace al sonar y cambia con
-   * cada aviso, así que se sustituye por su identificador y no se añade otra.
+   * Todo lo que pasa en este hilo, en vivo. Cómo cambia el hilo con cada cosa
+   * está en `lib/hilo.ts`; aquí solo se decide si toca aplicarlo.
+   *
+   * `mientras` guarda lo que llega durante una puesta al día: la respuesta se
+   * leyó de la base antes, y ponerla encima lo borraría.
    */
-  useEffect(() => suscribir((evento, data) => {
-    if (evento !== "call.received" || data["chatId"] !== chat) return;
-    const call = data["call"] as Llamada | undefined;
-    const id = data["messageId"] as string | undefined;
-    if (!call || !id) return;
-    setMensajes((prev) => prev.some((x) => x.id === id)
-      ? prev.map((x) => (x.id === id ? { ...x, call } : x))
-      : ventanaRef.current ? prev : [...prev, {
-          id, providerMessageId: null, fromMe: false, kind: "call", body: null,
-          state: "delivered", timestamp: new Date(call.startedAt).toISOString(),
-          senderAddress: call.from, call,
-        }]);
-  }), [chat, suscribir]);
+  const mientras = useRef<[string, Record<string, unknown>][] | null>(null);
+  const alDia = useCallback(async (limite: number): Promise<void> => {
+    // Viendo mensajes antiguos no hay final que poner al día: se pide al volver.
+    if (ventanaRef.current) return;
+    const cola: [string, Record<string, unknown>][] = [];
+    mientras.current = cola;
+    const r = await fetch(
+      `/api/omni/v1/lines/${lineId}/chats/${encodeURIComponent(chat)}/messages?limit=${limite}`,
+    ).catch(() => null);
+    const pedidos = r?.ok ? ((await r.json()) as { data: Mensaje[] }).data.reverse() : null;
+    if (mientras.current !== cola) return;
+    mientras.current = null;
+    if (!pedidos || ventanaRef.current) return;
+    setMensajes((prev) => cola.reduce(
+      (hilo, [evento, data]) => aplicarAlHilo(hilo, evento, data, chat),
+      ponerAlDia(prev, pedidos, limite),
+    ));
+    leerPronto();
+  }, [lineId, chat, leerPronto]);
 
-  useEffect(() => suscribir((evento, data) => {
-    if (!evento.startsWith("message.")) return;
-    const key = (data["key"] ?? {}) as { id?: string; remoteJid?: string; fromMe?: boolean };
-
-    /*
-     * Los acuses se aplican por IDENTIFICADOR, sin mirar la conversación:
-     * WhatsApp puede reportar el chat de un acuse con otra forma de la misma
-     * dirección, y filtrar por chat dejaba el estado sin actualizar nunca.
-     */
-    if (evento === "message.receipt") {
-      const estado = String(data["state"] ?? "");
-      const cliente = data["clientMessageId"] as string | undefined;
-      setMensajes((prev) =>
-        prev.map((x) =>
-          (x.providerMessageId !== null && x.providerMessageId === key.id)
-          || (cliente !== undefined && x.clientMessageId === cliente)
-            ? { ...x, state: estado, providerMessageId: x.providerMessageId ?? key.id ?? null }
-            : x));
-      return;
-    }
-
-    /*
-     * Un envío que se dio por perdido: la cola agotó sus intentos. Llega por
-     * el identificador que pusimos al enviar —puede que WhatsApp nunca le
-     * diera uno— y con el motivo, que es lo que se enseña bajo la burbuja.
-     */
-    if (evento === "message.failed") {
-      const cliente = data["clientMessageId"] as string | undefined;
-      if (!cliente) return;
-      const motivo = typeof data["reason"] === "string" ? data["reason"] : null;
-      setMensajes((prev) => prev.map((x) => (x.clientMessageId === cliente
-        ? { ...x, state: "failed", failureReason: motivo } : x)));
-      return;
-    }
-
-    // El fichero llega DESPUÉS del mensaje —la descarga va en una cola—, así
-    // que el hueco pintado se rellena aquí sin recargar.
-    if (evento === "message.updated") {
-      // Una edición: el motor ya la abrió y trae el texto nuevo.
-      if (typeof data["text"] === "string" && data["editedAt"]) {
-        const texto = data["text"] as string;
-        const editedAt = data["editedAt"] as string;
-        setMensajes((prev) => prev.map((x) =>
-          x.providerMessageId === key.id ? { ...x, body: texto, editedAt } : x));
-        return;
-      }
-      const medio = data["media"] as TipoMedio | undefined;
-      if (!medio) return;
-      setMensajes((prev) =>
-        prev.map((x) =>
-          x.providerMessageId === key.id ? { ...x, media: medio, mediaError: null } : x));
-      return;
-    }
-
-    /*
-     * Una reacción NO es un mensaje.
-     *
-     * Llega por el mismo canal, y sin esto se añadía al hilo como una burbuja
-     * vacía con la palabra «reaction» dentro. Es un dato SOBRE otro mensaje:
-     * su sitio es el del mensaje al que apunta.
-     *
-     * Se aplica por identificador y sin mirar la conversación, como los
-     * acuses: el chat de una reacción puede venir con otra forma de la misma
-     * dirección, y filtrar por él dejaba la reacción sin aparecer nunca.
-     */
-    if (evento === "message.reaction") {
-      const emoji = String(data["emoji"] ?? "").trim();
-      const mia = key.fromMe === true;
-      setMensajes((prev) => prev.map((x) => {
-        if (x.providerMessageId !== key.id) return x;
-        const lista = (x.reacciones ?? []).map((r) => ({ ...r }));
-
-        // De cada persona solo puede haber una: la nueva retira la anterior.
-        // La nuestra se sabe cuál era; la ajena no —el modelo agrupa por
-        // emoji, no por persona— y esa se corrige al recargar.
-        if (mia) {
-          const i = lista.findIndex((r) => r.mia);
-          const previa = lista[i];
-          if (previa) {
-            if (previa.cuantas > 1) { previa.cuantas--; previa.mia = false; }
-            else lista.splice(i, 1);
-          }
-        }
-
-        // Un emoji vacío es cómo WhatsApp dice «la retiro».
-        if (emoji) {
-          const igual = lista.find((r) => r.emoji === emoji);
-          if (igual) { igual.cuantas++; igual.mia = igual.mia || mia; }
-          else lista.push({ emoji, cuantas: 1, mia });
-        }
-        return { ...x, reacciones: lista };
-      }));
-      return;
-    }
-
-    // Retirado por quien lo escribió: se marca donde está, no se quita de la
-    // lista, para que quien lee vea que ahí hubo algo.
-    if (evento === "message.deleted") {
-      setMensajes((prev) =>
-        prev.map((x) => (x.providerMessageId === key.id ? { ...x, deleted: true } : x)));
-      return;
-    }
-
-    if (evento === "message.upsert") return;
-    // `chatId` es la conversación donde el motor lo guardó: la misma persona
-    // puede escribir por su teléfono o por su LID y su chat es uno solo.
-    if (((data["chatId"] as string | undefined) ?? key.remoteJid) !== chat) return;
-
-    /*
-     * Lo que no es contenido no entra en el hilo.
-     *
-     * Una reacción ya se aplicó arriba, y un `protocolMessage` es una orden
-     * sobre otro mensaje. El motor tampoco los guarda, así que pintarlos aquí
-     * creaba burbujas que desaparecían al recargar.
-     */
-    const kind = String(data["kind"] ?? "text");
-    if (kind === "reaction" || kind === "system") return;
-    if (ventanaRef.current) { setHayNuevos(true); return; }
-
-    setMensajes((prev) => {
-      if (key.id && prev.some((x) => x.providerMessageId === key.id)) return prev;
-
+  useEffect(() => {
+    const soltar = suscribir((evento, data) => {
       /*
-       * Un mensaje propio que vuelve es el eco del que ya fijamos al enviarlo.
-       * Se empareja por el identificador que pusimos NOSOTROS, que viaja con el
-       * evento: comparar el texto falla con dos mensajes iguales seguidos y no
-       * sirve para un audio, que no tiene.
+       * Se acaba de empezar a escuchar: lo que pasara antes no ha llegado. La
+       * primera vez son los instantes entre que el servidor preparó la página y
+       * ahora, y con los últimos basta; tras una caída puede faltar cualquier cosa.
        */
-      if (key.fromMe) {
-        const cliente = data["clientMessageId"] as string | undefined;
-        const i = cliente !== undefined
-          ? prev.findIndex((x) => x.clientMessageId === cliente)
-          : prev.findLastIndex(
-              (x) => x.fromMe && !x.providerMessageId
-                && x.body === ((data["text"] as string | null) ?? null),
-            );
-        if (i >= 0) {
-          const copia = [...prev];
-          copia[i] = { ...copia[i]!, providerMessageId: key.id ?? null, state: "sent" };
-          return copia;
-        }
-      }
-
-      /*
-       * La cita, resuelta con lo que ya está en pantalla.
-       *
-       * El evento trae el identificador del citado y una copia de su
-       * contenido, pero no el nombre de quien lo escribió ni su miniatura: eso
-       * lo resuelve la API al cargar. Si el citado está en el hilo se saca de
-       * ahí —sale completo, con miniatura—; si no, se pinta con la copia, que
-       * es lo que WhatsApp también hace.
-       */
-      const citaEvento = data["replyTo"] as
-        { id?: string; author?: string | null; kind?: string; text?: string | null }
-        | undefined;
-      let cita: CitaDe | null = null;
-      if (citaEvento?.id) {
-        const original = prev.find((x) => x.providerMessageId === citaEvento.id);
-        cita = original
-          ? citaDeMensaje(original)
-          : {
-              id: citaEvento.id, fromMe: false, senderName: null,
-              kind: citaEvento.kind ?? "unknown", body: citaEvento.text ?? null,
-              thumbUrl: null, disponible: false,
-            };
-      }
-
-      const contactos = kind === "contact" && Array.isArray(data["contacts"])
-        ? data["contacts"] as ContactoCompartido[] : undefined;
-      return [...prev, {
-        id: key.id ?? crypto.randomUUID(),
-        providerMessageId: key.id ?? null,
-        fromMe: key.fromMe ?? false,
-        kind,
-        // whatsapp-web.js manda la tarjeta entera como texto: se enseña leída.
-        body: contactos ? null : (data["text"] as string | null) ?? null,
-        ...(contactos ? { contacts: contactos } : {}),
-        state: key.fromMe ? "sent" : "delivered",
-        timestamp: new Date(Number(data["timestamp"] ?? Date.now())).toISOString(),
-        ...(cita ? { replyTo: cita } : {}),
-        /*
-         * Los nombres los pone el motor en el evento: quién escribe y a quién
-         * menciona. Sin ellos un mensaje recién llegado enseñaba el número
-         * hasta recargar, y el mismo mensaje cambiaba de aspecto al hacerlo.
-         */
-        ...(typeof data["senderName"] === "string"
-          ? { senderName: data["senderName"] as string } : {}),
-        ...(typeof data["senderAvatarUrl"] === "string"
-          ? { senderAvatarUrl: data["senderAvatarUrl"] as string } : {}),
-        // Quién escribe, para saber dónde empieza cada tanda en un grupo.
-        ...(key.fromMe ? {} : {
-          senderAddress: (data["key"] as { participant?: string })?.participant
-            ?? key.remoteJid ?? null,
-        }),
-        ...(data["mentionNames"]
-          ? {
-              mentions: Object.entries(data["mentionNames"] as Record<string, string>)
-                .map(([token, name]) => ({ token, name })),
-            }
-          : {}),
-      }];
-    });
-  }), [chat, suscribir]);
+      if (evento === AL_DIA) { void alDia(data["primera"] ? 30 : 100); return; }
+      mientras.current?.push([evento, data]);
+      const nuevo = evento === "message.received" || evento === "message.sent" || evento === "call.received";
+      const deAqui = data["chatId"] === chat;
+      // Viendo mensajes de hace meses, lo nuevo no se pega al final: se avisa.
+      if (nuevo && ventanaRef.current) { if (deAqui) setHayNuevos(true); return; }
+      setMensajes((prev) => aplicarAlHilo(prev, evento, data, chat));
+      if (deAqui && evento === "message.received") leerPronto();
+    }, { recientes: true });
+    return () => { mientras.current = null; soltar(); };
+  }, [chat, suscribir, alDia, leerPronto]);
 
   /*
    * Quién lleva este chat y en qué estado. Se sigue en vivo: si otra persona
@@ -505,7 +332,7 @@ export function Conversacion({
    */
   const [notasDe, setNotasDe] = useState<{ chat: string; lista: Nota[] } | null>(null);
   const notas = notasDe?.chat === chat ? notasDe.lista : [];
-  useEffect(() => {
+  const pedirNotas = useCallback((): (() => void) => {
     let vivo = true;
     void fetch(`/api/omni/v1/lines/${lineId}/chats/${encodeURIComponent(chat)}/notes?limit=200`)
       .then(async (r) => (r.ok ? ((await r.json()) as { data: Nota[] }).data : []))
@@ -513,7 +340,9 @@ export function Conversacion({
       .catch(() => {});
     return () => { vivo = false; };
   }, [lineId, chat]);
+  useEffect(() => pedirNotas(), [pedirNotas]);
   useEffect(() => suscribir((evento, data) => {
+    if (evento === AL_DIA) { pedirNotas(); return; }
     if (evento !== "note.created" && evento !== "note.deleted") return;
     const n = data as unknown as Nota;
     if (n.chatId !== chat) return;
@@ -522,7 +351,7 @@ export function Conversacion({
       const sin = lista.filter((x) => x.id !== n.id);
       return { chat, lista: evento === "note.created" ? [n, ...sin] : sin };
     });
-  }), [chat, suscribir]);
+  }), [chat, suscribir, pedirNotas]);
   // Escribiendo una nota, o un mensaje. Al cambiar de chat se vuelve a
   // mensaje: entrar en otro chat y escribir tiene que ser lo de siempre.
   const [modoNotaEn, setModoNotaEn] = useState<string | null>(null);
@@ -678,8 +507,7 @@ export function Conversacion({
         campo, data.storageKey, pie, file.name, extra, replyTo);
       if (enviado) {
         const conCita = cita ? { ...enviado, replyTo: cita } : enviado;
-        setMensajes((prev) =>
-          prev.some((x) => x.id === conCita.id) ? prev : [...prev, conCita]);
+        setMensajes((prev) => conEnviado(prev, conCita));
       }
       return true;
     } catch (e) {
@@ -1161,67 +989,54 @@ export function Conversacion({
     setProblema(`No se pudo reintentar: ${detalle?.detail ?? "no hay conexión con el servidor"}.`);
   };
 
-  /** Reacciona a un mensaje. Repetir el mismo emoji la retira, como WhatsApp. */
+  /** Pide algo a la API sobre un mensaje. Devuelve el motivo si no se pudo. */
+  const pedir = async (m: Mensaje, ruta: string, cuerpo: object): Promise<string | null> => {
+    const r = await fetch(
+      `/api/omni/v1/lines/${lineId}/chats/${encodeURIComponent(chat)}/messages/${encodeURIComponent(m.providerMessageId!)}/${ruta}`,
+      { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(cuerpo) },
+    ).catch(() => null);
+    if (r?.ok) return null;
+    const detalle = (await r?.json().catch(() => null)) as { detail?: string } | null;
+    return detalle?.detail ?? "no hay conexión con el servidor";
+  };
+
+  /**
+   * Reacciona a un mensaje. Repetir el mismo emoji la retira, como WhatsApp.
+   *
+   * Se pinta antes de que conteste la red: una reacción que tarda medio segundo
+   * en aparecer se pulsa dos veces. Lo definitivo llega por el socket; si no
+   * se pudo, vuelve como estaba y se dice por qué: se quedaba puesta aquí y en
+   * WhatsApp no la veía nadie.
+   */
   const reaccionar = async (m: Mensaje, emoji: string): Promise<void> => {
     if (!m.providerMessageId) return;
-    const yaEstaba = m.reacciones?.some((r) => r.mia && r.emoji === emoji);
-    const final = yaEstaba ? "" : emoji;
-
-    // Se pinta antes de que conteste la red: una reacción que tarda medio
-    // segundo en aparecer se pulsa dos veces.
-    setMensajes((prev) => prev.map((x) => {
-      if (x.id !== m.id) return x;
-      const otras = (x.reacciones ?? []).filter((r) => !r.mia);
-      return {
-        ...x,
-        reacciones: final ? [...otras, { emoji: final, cuantas: 1, mia: true }] : otras,
-      };
-    }));
-
-    await fetch(
-      `/api/omni/v1/lines/${lineId}/chats/${encodeURIComponent(chat)}/messages/${encodeURIComponent(m.providerMessageId)}/reaction`,
-      {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ emoji: final }),
-      },
-    ).catch(() => {});
+    const final = m.reacciones?.some((r) => r.mia && r.emoji === emoji) ? "" : emoji;
+    const mia = m.reacciones?.find((r) => r.mia)?.emoji ?? "";
+    const poner = (e: string) => setMensajes((prev) => prev.map((x) =>
+      (x.id === m.id ? { ...x, reacciones: conMiReaccion(x.reacciones, e) } : x)));
+    setProblema(null);
+    poner(final);
+    const fallo = await pedir(m, "reaction", { emoji: final });
+    if (!fallo) return;
+    poner(mia);
+    setProblema(`No se pudo reaccionar: ${fallo}.`);
   };
 
   /**
    * Vota en una encuesta con el voto entero. Se pinta al instante, como una
-   * reacción; si la API dice que no, vuelve como estaba y se devuelve el
+   * reacción; si la API dice que no, vuelve mi voto de antes y se devuelve el
    * motivo para que la encuesta lo enseñe.
    */
   const votar = async (m: Mensaje, opciones: string[]): Promise<string | null> => {
     if (!m.providerMessageId || !m.poll) return "este mensaje todavía no ha salido";
-    const antes = m.poll;
-    const poner = (poll: typeof antes) => setMensajes((prev) =>
-      prev.map((x) => (x.id === m.id ? { ...x, poll } : x)));
-
-    const yaVotaba = antes.options.some((o) => o.mine);
-    const votare = opciones.length > 0;
-    poner({
-      ...antes,
-      totalVotes: antes.totalVotes - (yaVotaba ? 1 : 0) + (votare ? 1 : 0),
-      options: antes.options.map((o) => {
-        const mia = opciones.includes(o.name);
-        return { ...o, mine: mia, votes: o.votes - (o.mine ? 1 : 0) + (mia ? 1 : 0) };
-      }),
-    });
-
-    const r = await fetch(
-      `/api/omni/v1/lines/${lineId}/chats/${encodeURIComponent(chat)}/messages/${encodeURIComponent(m.providerMessageId)}/vote`,
-      {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ options: opciones }),
-      },
-    ).catch(() => null);
-    if (r?.ok) return null;
-    poner(antes);
-    const detalle = (await r?.json().catch(() => null)) as { detail?: string } | null;
-    return detalle?.detail ?? "no hay conexión con el servidor";
+    const mias = m.poll.options.filter((o) => o.mine).map((o) => o.name);
+    // Sobre lo que haya en ese momento: entre medias puede haber votado alguien.
+    const poner = (voto: string[]) => setMensajes((prev) => prev.map((x) =>
+      (x.id === m.id && x.poll ? { ...x, poll: conMiVoto(x.poll, voto) } : x)));
+    poner(opciones);
+    const fallo = await pedir(m, "vote", { options: opciones });
+    if (fallo) poner(mias);
+    return fallo;
   };
 
   /**
@@ -1316,7 +1131,7 @@ export function Conversacion({
         onSelect: () => { window.open(m.media!.url, "_blank", "noreferrer"); },
       });
     }
-    if (m.providerMessageId) {
+    if (m.providerMessageId && !m.deleted) {
       opciones.push({
         texto: "Reaccionar",
         onSelect: () => setReaccionando(m.id),
@@ -1328,12 +1143,12 @@ export function Conversacion({
       opciones.push({ texto: "Reenviar", Icono: IconoReenviar, onSelect: () => setReenviando(m) });
     }
     // Lo que todavía se está enviando no tiene fila a la que poner la estrella.
-    if (!m.deleted && !m.id.startsWith("pendiente-")) {
+    if (!m.deleted && m.state !== "enviando") {
       opciones.push(m.starred
         ? { texto: "No destacar", Icono: IconoEstrellaLlena, onSelect: () => destacar(m, false) }
         : { texto: "Destacar", Icono: IconoEstrella, onSelect: () => destacar(m, true) });
     }
-    if (m.fromMe && m.providerMessageId) {
+    if (m.fromMe && m.providerMessageId && !m.deleted) {
       opciones.push({
         texto: "Borrar para todos",
         peligro: true,
@@ -1344,9 +1159,8 @@ export function Conversacion({
             `/api/omni/v1/lines/${lineId}/chats/${encodeURIComponent(chat)}/messages/${encodeURIComponent(m.providerMessageId!)}`,
             { method: "DELETE" },
           );
-          if (r.ok) {
-            setMensajes((prev) => prev.filter((x) => x.id !== m.id));
-          }
+          // Se marca y no se quita, que es como se ve al recargar y en WhatsApp.
+          if (r.ok) setMensajes((prev) => prev.map((x) => (x.id === m.id ? { ...x, deleted: true } : x)));
         },
       });
     }
@@ -1549,7 +1363,11 @@ export function Conversacion({
                   onContextMenu={(e) => { setSobre(m); menu.enContexto(e); }}
                   className={`mensaje-nuevo flex items-start gap-1.5 ${
                     m.fromMe ? "justify-end" : "justify-start"
-                  } ${primeroDeTanda ? "mt-2" : ""}`}
+                  } ${primeroDeTanda ? "mt-2" : ""} ${
+                    // Sitio para las reacciones, que asoman por debajo: sin él
+                    // tapaban el texto y la burbuja siguiente.
+                    m.reacciones?.length && !m.deleted ? "mb-5" : ""
+                  }`}
                 >
                   {conFoto && (
                     <span className="w-8 shrink-0">
@@ -1662,29 +1480,13 @@ export function Conversacion({
                       </p>
                     )}
 
-                    {(m.reacciones?.length ?? 0) > 0 && (
-                      <span
-                        className={`absolute -bottom-2.5 flex gap-0.5 ${
-                          m.fromMe ? "right-2" : "left-2"
-                        }`}
-                      >
-                        {m.reacciones!.map((r) => (
-                          <button
-                            key={r.emoji}
-                            type="button"
-                            onClick={() => void reaccionar(m, r.emoji)}
-                            title={r.mia ? "Tu reacción; púlsala para quitarla" : undefined}
-                            className={`flex items-center gap-0.5 rounded-full border px-1.5 py-px text-[11px] ${
-                              r.mia
-                                ? "border-(--color-acento) bg-(--color-acento-tenue)"
-                                : "border-(--color-borde) bg-(--color-panel)"
-                            }`}
-                          >
-                            <span>{r.emoji}</span>
-                            {r.cuantas > 1 && <span>{r.cuantas}</span>}
-                          </button>
-                        ))}
-                      </span>
+                    {/* En uno retirado no se enseñan, como en WhatsApp. */}
+                    {!m.deleted && (
+                      <ReaccionesDeMensaje
+                        reacciones={m.reacciones ?? []}
+                        propio={m.fromMe}
+                        onQuitar={() => void reaccionar(m, m.reacciones?.find((r) => r.mia)?.emoji ?? "")}
+                      />
                     )}
 
                     {reaccionando === m.id && (
@@ -2004,14 +1806,15 @@ export function Conversacion({
               ajustarAltura();
               setConsulta(null);
               setBarra(null);
-              startTransition(() => anadirPendiente(texto));
+              const clientMessageId = `panel-${crypto.randomUUID()}`;
+              startTransition(() => anadirPendiente({ texto, clientMessageId }));
 
               // Lo que se ve dice «@Rodrigo»; lo que se manda, «@número» y a
               // quién. Ver lib/menciones.ts.
               const conMenciones = prepararMenciones(texto, elegidas.current);
               elegidas.current = new Map();
               const enviado = await enviar(
-                conMenciones.texto, citado?.providerMessageId ?? undefined,
+                conMenciones.texto, clientMessageId, citado?.providerMessageId ?? undefined,
                 conMenciones.mentions.length > 0 ? conMenciones.mentions : undefined,
               );
               if (enviado) {
@@ -2027,8 +1830,7 @@ export function Conversacion({
                   ...(citaLocal ? { replyTo: citaLocal } : {}),
                   ...(conMenciones.menciones.length > 0 ? { mentions: conMenciones.menciones } : {}),
                 };
-                setMensajes((prev) =>
-                  prev.some((x) => x.id === conCita.id) ? prev : [...prev, conCita]);
+                setMensajes((prev) => conEnviado(prev, conCita));
               }
             });
           }}
@@ -2121,10 +1923,7 @@ export function Conversacion({
               onCerrar={() => setStickers(false)}
               onElegir={async (storageKey) => {
                 const enviado = await enviarMedio("sticker", storageKey, "", "sticker.webp");
-                if (enviado) {
-                  setMensajes((prev) =>
-                    prev.some((x) => x.id === enviado.id) ? prev : [...prev, enviado]);
-                }
+                if (enviado) setMensajes((prev) => conEnviado(prev, enviado));
               }}
             />
           )}

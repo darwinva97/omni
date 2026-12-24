@@ -328,49 +328,127 @@ run("runtime del motor, de punta a punta", () => {
     expect(tras!.body).toBe("me arrepiento de esto");
   });
 
-  it("un protocolMessage de retirada marca el original y no añade burbuja", async () => {
-    // Según la versión del cliente, la retirada llega por `messages.delete` o
-    // colada entre los mensajes como `protocolMessage`. Las dos cuentan.
+  it("lo que cambia algo se anuncia con el chat donde está, y lo que no cambia nada no se anuncia", async () => {
+    // Las retiradas y ediciones de WhatsApp, de punta a punta, en `fidelidad.int.spec.ts`.
     await H.runtime.connect(LINE);
     await H.driver.scan(asLineId(LINE), "51999888777");
     await H.driver.inbound(asLineId(LINE), "51988777666", "esto se va a retirar");
     await settle(400);
-
     const [fila] = await h.db.select().from(messageTable)
       .where(and(eq(messageTable.lineId, LINE), eq(messageTable.fromMe, false)));
 
-    await H.runtime.publish("message.received", LINE, {
-      key: { id: "PROTO-1", remoteJid: "51988777666@s.whatsapp.net" },
-      kind: "system", timestamp: Date.now(),
-      raw: { message: { protocolMessage: { key: { id: fila!.providerMessageId }, type: 0 } } },
-    });
-    await settle(300);
-
-    const todas = await h.db.select().from(messageTable).where(eq(messageTable.lineId, LINE));
-    expect(todas.find((m) => m.providerMessageId === "PROTO-1")).toBeUndefined();
-    expect(todas.find((m) => m.id === fila!.id)!.deletedAt).not.toBeNull();
+    const vistos: EventEnvelope[] = [];
+    await H.bus.subscribe<EventEnvelope>(`org:${ORG}`, (e) => { vistos.push(e); });
+    const retirada = { key: { id: fila!.providerMessageId, remoteJid: "51988777666@s.whatsapp.net" } };
+    await H.runtime.publish("message.deleted", LINE, retirada);
+    await H.runtime.publish("message.deleted", LINE, retirada);
+    expect(vistos.map((e) => e.event)).toEqual(["message.deleted"]);
+    expect(vistos[0]!.data).toMatchObject({ chatId: "51988777666@s.whatsapp.net", deletedAt: expect.any(String) });
   });
 
-  it("cuando el otro lado pone los mensajes temporales, el chat lo apunta", async () => {
-    // Es la única forma de saberlo: WhatsApp no deja preguntarlo.
+  it("un oyente lento no retrasa el siguiente mensaje de nadie", async () => {
+    /*
+     * Una regla que llama a un servidor ajeno, o un plugin colgado. Se les
+     * esperaba dentro de la ingesta: mientras contestaban, no entraba nada más.
+     */
     await H.runtime.connect(LINE);
     await H.driver.scan(asLineId(LINE), "51999888777");
-    await H.driver.inbound(asLineId(LINE), "51988777666", "hola");
-    await settle(400);
-
-    await H.runtime.publish("message.received", LINE, {
-      key: { id: "PROTO-EF", remoteJid: "51988777666@s.whatsapp.net" },
-      kind: "system", timestamp: Date.now(),
-      raw: { message: { protocolMessage: { type: 3, ephemeralExpiration: 86400 } } },
+    const orden: string[] = [];
+    let soltar: () => void = () => {};
+    const atasco = new Promise<void>((r) => { soltar = r; });
+    H.runtime.onEvent(async (e) => {
+      if (e.event !== "message.received") return;
+      await atasco;
+      orden.push((e.data as { text: string }).text);
     });
-    await settle(300);
+    for (const t of ["uno", "dos", "tres"]) await H.driver.inbound(asLineId(LINE), "51988777666", t);
+    const filas = await until(async () => {
+      const f = await h.db.select().from(messageTable)
+        .where(and(eq(messageTable.lineId, LINE), eq(messageTable.fromMe, false)));
+      return f.length === 3 ? f : null;
+    }, "los tres guardados con el oyente atascado");
+    expect(filas).toHaveLength(3);
+    expect(orden).toEqual([]);
+    // Y cuando se desatasca, le llegan en orden.
+    soltar();
+    await until(async () => (orden.length === 3 ? true : null), "el oyente recibe los tres");
+    expect(orden).toEqual(["uno", "dos", "tres"]);
+  });
 
-    const [chat] = await h.db.select({ s: chatTable.ephemeralSeconds }).from(chatTable)
-      .where(and(eq(chatTable.lineId, LINE), eq(chatTable.address, "51988777666@s.whatsapp.net")));
-    expect(chat?.s).toBe(86400);
-    // Y no deja burbuja: es un aviso sobre el chat, no un mensaje.
-    const todas = await h.db.select().from(messageTable).where(eq(messageTable.lineId, LINE));
-    expect(todas.find((m) => m.providerMessageId === "PROTO-EF")).toBeUndefined();
+  it("si la base deja de contestar un momento, el mensaje no se pierde", async () => {
+    // WhatsApp ya lo da por entregado y no lo repite: un reinicio de Postgres
+    // se llevaba por delante todo lo que llegara mientras tanto.
+    await H.runtime.connect(LINE);
+    await H.driver.scan(asLineId(LINE), "51999888777");
+    const original = h.db.execute.bind(h.db);
+    let fallos = 2;
+    h.db.execute = ((...a: Parameters<typeof original>) => {
+      if (fallos > 0) {
+        fallos--;
+        throw Object.assign(new Error("consulta fallida"), { cause: Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" }) });
+      }
+      return original(...a);
+    }) as typeof h.db.execute;
+    try {
+      await H.driver.inbound(asLineId(LINE), "51988777666", "llegué justo entonces");
+      expect(fallos).toBe(0);
+      const filas = await h.db.select().from(messageTable).where(eq(messageTable.lineId, LINE));
+      expect(filas.map((f) => f.body)).toEqual(["llegué justo entonces"]);
+    } finally {
+      h.db.execute = original;
+    }
+  });
+
+  it("si el bus falla, el webhook sale igual", async () => {
+    await H.runtime.connect(LINE);
+    await H.driver.scan(asLineId(LINE), "51999888777");
+    const original = H.bus.publish.bind(H.bus);
+    H.bus.publish = async () => { throw new Error("payload string too long"); };
+    try {
+      await H.driver.inbound(asLineId(LINE), "51988777666", "con el bus roto");
+      await until(async () => H.deliveries.find((d) => d.body.includes("con el bus roto")) ?? null, "el webhook sale");
+    } finally {
+      H.bus.publish = original;
+    }
+  });
+
+  it("una respuesta automática no apaga el globo de lo que nadie ha leído", async () => {
+    await H.runtime.connect(LINE);
+    await H.driver.scan(asLineId(LINE), "51999888777");
+    await H.driver.inbound(asLineId(LINE), "51988777666", "¿hay alguien?");
+    await settle(300);
+    const pendientes = async () => (await h.db.select({ n: chatTable.unreadCount }).from(chatTable)
+      .where(eq(chatTable.lineId, LINE)))[0]?.n;
+
+    await H.runtime.send(LINE, { to: "51988777666", text: "te atendemos en breve" }, { connectorId: "regla" });
+    expect(await pendientes()).toBe(1);
+  });
+
+  it("dos veces el mismo envío A LA VEZ es uno solo", async () => {
+    await H.runtime.connect(LINE);
+    await H.driver.scan(asLineId(LINE), "51999888777");
+    const input = { to: "51988777666", text: "a la vez", clientMessageId: "idem-doble" };
+    const [a, b] = await Promise.all([H.runtime.send(LINE, input), H.runtime.send(LINE, input)]);
+    expect(b).toEqual(a);
+    expect(await h.db.select().from(messageTable)
+      .where(and(eq(messageTable.lineId, LINE), eq(messageTable.clientMessageId, "idem-doble")))).toHaveLength(1);
+  });
+
+  it("reintentar una encuesta que falló manda la encuesta, no su pregunta como texto", async () => {
+    await H.runtime.connect(LINE);
+    await H.driver.scan(asLineId(LINE), "51999888777");
+    const poll = { question: "¿Vamos?", options: ["Sí", "No"], allowMultipleAnswers: false };
+    const { messageId } = await H.runtime.send(LINE, { to: "51988777666", poll, clientMessageId: "enc-fallida" });
+    await until(async () => (await estadoDe("enc-fallida")) === "read" ? true : null, "salió la primera vez");
+    await h.sql`UPDATE message SET state = 'failed' WHERE line_id = ${LINE} AND client_message_id = 'enc-fallida'`;
+
+    const mandados: unknown[] = [];
+    const original = H.driver.send.bind(H.driver);
+    H.driver.send = async (cmd) => { mandados.push(cmd.input); return original(cmd); };
+    await H.runtime.resend(LINE, messageId);
+    await until(async () => (mandados.length > 0 ? true : null), "se vuelve a mandar");
+    expect(mandados[0]).toMatchObject({ poll, clientMessageId: "enc-fallida" });
+    expect(mandados[0]).not.toHaveProperty("text");
   });
 
   it("un canal sin nombre lo aprende al sincronizar, y no toca los que ya tienen", async () => {

@@ -255,6 +255,7 @@ export function registerCrmRoutes(app: OpenAPIHono<ApiEnv>, container: Container
         priority: input.priority, lineId: input.lineId ?? null, enabled: false,
         createdBy: principal.kind === "user" ? principal.userId : null,
       }).returning();
+      container.automatizaciones.olvidarReglas();
       return c.json({ data: presentarRegla(creada[0]!) }, 201);
     },
   );
@@ -292,6 +293,7 @@ export function registerCrmRoutes(app: OpenAPIHono<ApiEnv>, container: Container
         ))
         .returning();
       if (actualizada.length === 0) throw new OmniError("not_found", "esa regla no existe");
+      container.automatizaciones.olvidarReglas();
       return c.json({ data: presentarRegla(actualizada[0]!) }, 200);
     },
   );
@@ -314,6 +316,7 @@ export function registerCrmRoutes(app: OpenAPIHono<ApiEnv>, container: Container
         ))
         .returning({ id: automationRuleTable.id });
       if (borradas.length === 0) throw new OmniError("not_found", "esa regla no existe");
+      container.automatizaciones.olvidarReglas();
       return c.json({ data: { ok: true } }, 200);
     },
   );

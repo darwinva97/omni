@@ -173,8 +173,8 @@ export interface Mensaje {
   failureReason?: string | null;
   /** Si lo tiene destacado quien mira. La estrella es de cada uno, no del chat. */
   starred?: boolean;
-  /** Reacciones agrupadas por emoji. */
-  reacciones?: { emoji: string; cuantas: number; mia: boolean }[];
+  /** Reacciones agrupadas por emoji, la más repetida primero. */
+  reacciones?: Reaccion[];
   /** Retirado por quien lo escribió. El cuerpo llega, pero no se enseña. */
   deleted?: boolean;
   /** Si se editó, cuándo. El cuerpo ya es el texto nuevo. */
@@ -237,11 +237,33 @@ export interface ContactoCompartido {
   vcard: string | null;
 }
 
+/** Una persona que ha reaccionado o votado, con el nombre que hay que enseñar. */
+export interface Quien { address: string; name: string }
+
+export interface Reaccion {
+  emoji: string;
+  cuantas: number;
+  /** Si una es de esta línea. */
+  mia: boolean;
+  /** De quiénes son las demás. */
+  de: Quien[];
+}
+
 export interface Encuesta {
   question: string;
   allowMultiple: boolean;
   totalVotes: number;
-  options: { name: string; votes: number; mine: boolean }[];
+  options: {
+    name: string; votes: number;
+    /** Si esta línea la votó. */
+    mine: boolean;
+    /** Quiénes más la votaron. */
+    voters: Quien[];
+  }[];
+  /** Quien la creó pidió que no se vea quién vota: solo hay números. */
+  anonymous?: boolean;
+  /** Cuándo deja de admitir votos, si tiene plazo. */
+  closesAt?: string | null;
 }
 
 export interface Cita {

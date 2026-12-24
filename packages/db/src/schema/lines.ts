@@ -1,4 +1,4 @@
-import { pgTable, text, timestamp, boolean, integer, jsonb, index, uniqueIndex, primaryKey } from "drizzle-orm/pg-core";
+import { customType, pgTable, text, timestamp, boolean, integer, jsonb, index, uniqueIndex, primaryKey } from "drizzle-orm/pg-core";
 import type { ChannelKind } from "@omni/shared";
 import { orgTable, userTable, type Role } from "./identity.js";
 
@@ -49,9 +49,15 @@ export const lineMemberTable = pgTable(
   (t) => [primaryKey({ columns: [t.lineId, t.userId] }), index("line_member_user_idx").on(t.userId)],
 );
 
+/** Bytes tal cual. Lo cifrado va aquí: en base64 ocuparía un tercio más. */
+const bytea = customType<{ data: Uint8Array; driverData: Uint8Array }>({ dataType: () => "bytea" });
+
 /**
  * Credenciales del driver, CIFRADAS. En base de datos y no en disco, para que
  * un redespliegue reconecte en vez de pedir otro escaneo del QR.
+ *
+ * Lo que cambia poco y va junto. Lo que cambia con cada mensaje —las sesiones
+ * de Signal de WhatsApp— va en `authKeyTable`, clave a clave.
  */
 export const authStateTable = pgTable(
   "auth_state",
@@ -62,6 +68,25 @@ export const authStateTable = pgTable(
     keyVersion: integer("key_version").notNull().default(1),
     updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
   },
+);
+
+/**
+ * Las claves de una sesión, una por fila y CIFRADAS.
+ *
+ * WhatsApp cambia una o dos por cada mensaje que se descifra. Guardadas todas
+ * juntas eran unos tres megas que se reescribían enteros cada vez; así se
+ * escribe solo la que cambia. Ver drizzle/0016_fidelidad_y_credenciales.sql.
+ */
+export const authKeyTable = pgTable(
+  "auth_key",
+  {
+    lineId: text("line_id").notNull().references(() => lineTable.id, { onDelete: "cascade" }),
+    /** Qué es: `session`, `pre-key`, `sender-key`, `lid-mapping`… Lo decide el driver. */
+    type: text("type").notNull(),
+    keyId: text("key_id").notNull(),
+    sealed: bytea("sealed").notNull(),
+  },
+  (t) => [primaryKey({ name: "auth_key_pk", columns: [t.lineId, t.type, t.keyId] })],
 );
 
 export const contactTable = pgTable(

@@ -31,6 +31,8 @@ export function deriveKey(master: string): Buffer {
   return scryptSync(master, SALT, 32);
 }
 
+interface Partes { nonce: Uint8Array; tag: Uint8Array; body: Uint8Array }
+
 export class SecretBox {
   readonly #key: Buffer;
   readonly version: number;
@@ -40,32 +42,20 @@ export class SecretBox {
     this.version = version;
   }
 
-  /** Devuelve `v1.<nonce>.<tag>.<ciphertext>` en base64url. */
-  seal(plain: Uint8Array): string {
+  #cerrar(plain: Uint8Array, contexto?: string): Partes {
     const nonce = randomBytes(NONCE_BYTES);
     const cipher = createCipheriv(ALGO, this.#key, nonce);
+    if (contexto !== undefined) cipher.setAAD(Buffer.from(contexto));
     const body = Buffer.concat([cipher.update(plain), cipher.final()]);
-    const tag = cipher.getAuthTag();
-    return [
-      `v${this.version}`,
-      nonce.toString("base64url"),
-      tag.toString("base64url"),
-      body.toString("base64url"),
-    ].join(".");
+    return { nonce, tag: cipher.getAuthTag(), body };
   }
 
-  open(sealed: string): Uint8Array {
-    const parts = sealed.split(".");
-    if (parts.length !== 4 || !parts[0]!.startsWith("v")) {
-      throw new SecretBoxError("caja sellada con formato desconocido");
-    }
-    const nonce = Buffer.from(parts[1]!, "base64url");
-    const tag = Buffer.from(parts[2]!, "base64url");
-    const body = Buffer.from(parts[3]!, "base64url");
+  #abrir({ nonce, tag, body }: Partes, contexto?: string): Uint8Array {
     if (nonce.length !== NONCE_BYTES || tag.length !== TAG_BYTES) {
       throw new SecretBoxError("nonce o etiqueta de autenticación con tamaño inválido");
     }
     const decipher = createDecipheriv(ALGO, this.#key, nonce);
+    if (contexto !== undefined) decipher.setAAD(Buffer.from(contexto));
     decipher.setAuthTag(tag);
     try {
       return Buffer.concat([decipher.update(body), decipher.final()]);
@@ -73,6 +63,46 @@ export class SecretBox {
       // GCM falla aquí si la caja fue manipulada o la clave no es la correcta.
       throw new SecretBoxError("no se pudo abrir la caja: clave incorrecta o contenido manipulado");
     }
+  }
+
+  /** Devuelve `v1.<nonce>.<tag>.<ciphertext>` en base64url. */
+  seal(plain: Uint8Array): string {
+    const { nonce, tag, body } = this.#cerrar(plain);
+    return [`v${this.version}`, ...[nonce, tag, body].map((b) => Buffer.from(b).toString("base64url"))].join(".");
+  }
+
+  open(sealed: string): Uint8Array {
+    const parts = sealed.split(".");
+    if (parts.length !== 4 || !parts[0]!.startsWith("v")) {
+      throw new SecretBoxError("caja sellada con formato desconocido");
+    }
+    const [nonce, tag, body] = parts.slice(1).map((p) => Buffer.from(p, "base64url")) as [Buffer, Buffer, Buffer];
+    return this.#abrir({ nonce, tag, body });
+  }
+
+  /**
+   * Lo mismo en binario: versión, nonce, etiqueta y cuerpo, seguidos.
+   *
+   * Para lo que se guarda en trozos pequeños y muchas veces, donde un tercio
+   * de más por el base64 se nota. `contexto` dice de quién es la caja y no va
+   * dentro: abrirla con otro falla, así que una fila copiada encima de otra no
+   * pasa por buena.
+   */
+  sealBytes(plain: Uint8Array, contexto: string): Uint8Array {
+    const { nonce, tag, body } = this.#cerrar(plain, contexto);
+    return Buffer.concat([Buffer.from([this.version]), nonce, tag, body]);
+  }
+
+  openBytes(sealed: Uint8Array, contexto: string): Uint8Array {
+    const b = Buffer.from(sealed.buffer, sealed.byteOffset, sealed.byteLength);
+    if (b.length < 1 + NONCE_BYTES + TAG_BYTES) {
+      throw new SecretBoxError("caja sellada con formato desconocido");
+    }
+    const finNonce = 1 + NONCE_BYTES;
+    const finTag = finNonce + TAG_BYTES;
+    return this.#abrir({
+      nonce: b.subarray(1, finNonce), tag: b.subarray(finNonce, finTag), body: b.subarray(finTag),
+    }, contexto);
   }
 
   /** Comprueba que una clave maestra abre una caja, sin revelar el contenido. */

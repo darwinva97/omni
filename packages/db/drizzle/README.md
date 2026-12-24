@@ -37,3 +37,6 @@ cada fichero se aplica **en una transacción**: o entra entero o no entra.
 | `0011_buscar_en_la_linea.sql` | Índice `(line_id, timestamp)` para buscar en todos los chats de una línea, de lo más nuevo atrás. |
 | `0012_sesion_oidc.sql` | `oidc_subject` y `oidc_session_id` en `app_session`, para cerrar las sesiones que el proveedor OIDC da por cerradas. |
 | `0013_sesion_oidc_revalidacion.sql` | Refresh token sellado y última comprobación en `app_session`, para revalidar con el proveedor cada pocos minutos. |
+| `0014_alcance_de_personas.sql` | Alcance por líneas y por chats para las personas del equipo. |
+| `0015_lineas_propias.sql` | Líneas que una persona limitada da de alta y son suyas. |
+| `0016_fidelidad_y_credenciales.sql` | `auth_key`: las claves de sesión, una por fila. En `poll`, lo de las encuestas con fotos, anónimas y con plazo. Corrige lo ya guardado de reacciones (autor), acuses (un puesto corridos) y mensajes duplicados. |

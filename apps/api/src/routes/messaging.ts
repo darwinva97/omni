@@ -1,9 +1,9 @@
 import { createRoute, z, type OpenAPIHono } from "@hono/zod-openapi";
-import { OmniError, parseAddress, type LineId } from "@omni/shared";
+import { esUnEmoji, OmniError, parseAddress, type LineId } from "@omni/shared";
 import { assertCapability, type ChannelDriver } from "@omni/channels";
 import type { Capability } from "@omni/shared";
 import { authorize, route as routeOf } from "@omni/core";
-import { agendaDe, contactTable, lineTable, messageTable, pollTable, pollVoteTable } from "@omni/db";
+import { agendaDe, contactTable, lineTable, messageTable } from "@omni/db";
 import { and, desc, eq } from "drizzle-orm";
 import type { Container } from "../container.js";
 import type { ApiEnv } from "./shared.js";
@@ -91,10 +91,7 @@ export function registerMessagingRoutes(app: OpenAPIHono<ApiEnv>, container: Con
         );
       }
 
-      await driver.editMessage!(lineId as LineId, chat, messageId, text);
-      await container.dbh.db.update(messageTable)
-        .set({ body: text, editedAt: new Date() })
-        .where(and(eq(messageTable.lineId, lineId), eq(messageTable.providerMessageId, messageId)));
+      await container.runtime.acciones.editar(lineId, chat, messageId, text);
       return c.json({ data: { ok: true } }, 200);
     },
   );
@@ -113,12 +110,7 @@ export function registerMessagingRoutes(app: OpenAPIHono<ApiEnv>, container: Con
 
       const driver = await driverOf(lineId);
       exigir(driver, "message.delete");
-      await driver.deleteMessage!(lineId as LineId, chat, messageId);
-      // Se marca como borrado en vez de eliminar la fila: la auditoría necesita
-      // saber que existió y quién lo quitó.
-      await container.dbh.db.update(messageTable)
-        .set({ deletedAt: new Date() })
-        .where(and(eq(messageTable.lineId, lineId), eq(messageTable.providerMessageId, messageId)));
+      await container.runtime.acciones.retirar(lineId, chat, messageId);
       return c.json({ data: { ok: true } }, 200);
     },
   );
@@ -127,10 +119,14 @@ export function registerMessagingRoutes(app: OpenAPIHono<ApiEnv>, container: Con
     createRoute({
       method: "post", path: "/v1/lines/{lineId}/chats/{chatId}/messages/{messageId}/reaction",
       tags: ["mensajes"], summary: "Reaccionar a un mensaje",
-      description: "Un emoji vacío retira la reacción, que es como lo expresa WhatsApp.",
+      description:
+        "Un emoji vacío retira la reacción, que es como lo expresa WhatsApp. Cada línea " +
+        "tiene como mucho una por mensaje: poner otra sustituye a la anterior.",
       request: {
         params: lineChat.extend({ messageId: z.string() }),
-        ...body(z.object({ emoji: z.string().max(8) })),
+        ...body(z.object({
+          emoji: z.string().refine(esUnEmoji, "tiene que ser UN emoji, o vacío para retirarla"),
+        })),
       },
       responses: { 200: json(Ok, "hecho"), ...errors },
     }),
@@ -141,7 +137,7 @@ export function registerMessagingRoutes(app: OpenAPIHono<ApiEnv>, container: Con
       await authorize(c.get("principal"), routeOf("message.react"), { lineId, chat });
       const driver = await driverOf(lineId);
       exigir(driver, "send.reaction");
-      await driver.react!(lineId as LineId, chat, messageId, emoji);
+      await container.runtime.acciones.reaccionar(lineId, chat, messageId, emoji);
       return c.json({ data: { ok: true } }, 200);
     },
   );
@@ -169,49 +165,7 @@ export function registerMessagingRoutes(app: OpenAPIHono<ApiEnv>, container: Con
       const driver = await driverOf(lineId);
       exigir(driver, "poll.vote");
 
-      const [encuesta] = await container.dbh.db
-        .select({ id: pollTable.id, options: pollTable.options, allowMultiple: pollTable.allowMultiple })
-        .from(pollTable)
-        .where(and(eq(pollTable.lineId, lineId), eq(pollTable.providerMessageId, messageId)))
-        .limit(1);
-      if (!encuesta) throw new OmniError("not_found", `no hay ninguna encuesta "${messageId}" en esta línea`);
-
-      const elegidas = [...new Set(options)];
-      const ajenas = elegidas.filter((o) => !encuesta.options.includes(o));
-      if (ajenas.length > 0) {
-        throw new OmniError("validation_failed", `la encuesta no tiene la opción «${ajenas[0]}»`);
-      }
-      if (!encuesta.allowMultiple && elegidas.length > 1) {
-        throw new OmniError("validation_failed", "esta encuesta admite una sola respuesta");
-      }
-
-      const [fila] = await container.dbh.db
-        .select({ raw: messageTable.raw })
-        .from(messageTable)
-        .where(and(eq(messageTable.lineId, lineId), eq(messageTable.providerMessageId, messageId)))
-        .limit(1);
-      await driver.votePoll!(lineId as LineId, chat, {
-        messageId, raw: (fila?.raw as { raw?: unknown } | null)?.raw ?? null,
-      }, elegidas);
-
-      /*
-       * Se apunta ya, con la dirección de la línea, que es con la que el hilo
-       * decide qué es «mío». Un voto enviado desde aquí no vuelve como evento:
-       * sin esto, la marca no aparecería hasta votar desde el teléfono.
-       */
-      const [linea] = await container.dbh.db
-        .select({ address: lineTable.address })
-        .from(lineTable).where(eq(lineTable.id, lineId)).limit(1);
-      if (linea?.address) {
-        const indices = elegidas.map((o) => encuesta.options.indexOf(o));
-        await container.dbh.db
-          .insert(pollVoteTable)
-          .values({ pollId: encuesta.id, voter: linea.address, selected: indices, at: new Date() })
-          .onConflictDoUpdate({
-            target: [pollVoteTable.pollId, pollVoteTable.voter],
-            set: { selected: indices, at: new Date() },
-          });
-      }
+      await container.runtime.acciones.votar(lineId, chat, messageId, options);
       return c.json({ data: { ok: true } }, 200);
     },
   );
@@ -222,10 +176,11 @@ export function registerMessagingRoutes(app: OpenAPIHono<ApiEnv>, container: Con
       tags: ["chats"], summary: "Marcar como leído",
       description:
         "Sin `messageIds` marca la conversación ENTERA, que es lo que pasa al " +
-        "abrirla. Con la lista, solo esos mensajes.\n\n" +
-        "Pone a cero nuestro contador de pendientes además de decírselo a la red: " +
-        "sin eso, abrir un chat lo dejaba leído en el teléfono y con el globo de " +
-        "no leídos puesto aquí.",
+        "abrirla. Con la lista, esos y los anteriores.\n\n" +
+        "Se lo dice a la red —en un grupo, a quien escribió cada mensaje— y ajusta " +
+        "nuestro contador de pendientes; el evento `chat.read` lo cuenta a las demás " +
+        "pantallas. `marcados` es cuántos «leído» se han mandado: cero si no había " +
+        "nada pendiente.",
       request: {
         params: lineChat,
         ...body(z.object({
@@ -240,44 +195,10 @@ export function registerMessagingRoutes(app: OpenAPIHono<ApiEnv>, container: Con
       const chat = parseAddress(decodeURIComponent(chatId));
       await authorize(c.get("principal"), routeOf("chat.markRead"), { lineId, chat });
 
-      /*
-       * Sin lista, se cogen los últimos entrantes que conocemos.
-       *
-       * WhatsApp marca por mensaje, no por conversación: para decir «lo he
-       * leído todo» hay que nombrar mensajes. Veinte bastan —el acuse de uno
-       * reciente arrastra a los anteriores— y pedir doscientos por abrir un
-       * chat sería una ráfaga por cada clic.
-       */
-      let ids = messageIds ?? [];
-      if (ids.length === 0) {
-        const filas = await container.dbh.db
-          .select({ providerMessageId: messageTable.providerMessageId })
-          .from(messageTable)
-          .where(and(
-            eq(messageTable.lineId, lineId),
-            eq(messageTable.chatId, chat.value),
-            eq(messageTable.fromMe, false),
-          ))
-          .orderBy(desc(messageTable.timestamp))
-          .limit(20);
-        ids = filas.map((f) => f.providerMessageId).filter((x): x is string => x !== null);
-      }
-
       const driver = await driverOf(lineId);
       exigir(driver, "chat.read");
-      if (ids.length > 0) {
-        // Que la red falle no puede dejar el contador puesto: lo que el usuario
-        // ve aquí es nuestro, y ya lo ha leído.
-        await driver.markRead!(lineId as LineId, chat, ids).catch(() => {});
-      }
-
-      const { chatTable } = await import("@omni/db");
-      await container.dbh.db
-        .update(chatTable)
-        .set({ unreadCount: 0 })
-        .where(and(eq(chatTable.lineId, lineId), eq(chatTable.address, chat.value)));
-
-      return c.json({ data: { ok: true, marcados: ids.length } }, 200);
+      const marcados = await container.runtime.acciones.leer(lineId, chat, messageIds);
+      return c.json({ data: { ok: true, marcados } }, 200);
     },
   );
 

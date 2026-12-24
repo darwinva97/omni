@@ -325,8 +325,8 @@ run("tiempo real", () => {
     const billete = (userId: string) => ({
       orgId: ORG, kind: "user" as const, userId, allowedLines: [], allowedChats: [],
     });
-    await gateway.añadir("s1", billete(ACOTADA), () => {}, () => cerrados.push("s1"));
-    await gateway.añadir("s2", billete(LIBRE), () => {}, () => cerrados.push("s2"));
+    await gateway.añadir("s1", billete(ACOTADA), { enviar: () => {}, cerrar: () => { cerrados.push("s1"); } });
+    await gateway.añadir("s2", billete(LIBRE), { enviar: () => {}, cerrar: () => { cerrados.push("s2"); } });
     await avisarCambioDeAcceso(bus, ORG, ACOTADA);
     await esperar(async () => cerrados.length > 0, "se cerró el socket");
     expect(cerrados).toEqual(["s1"]);

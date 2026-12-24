@@ -41,6 +41,24 @@ describe("caja sellada de credenciales", () => {
     expect(deriveKey(FRASE)).toHaveLength(32);
   });
 
+  it("en binario cierra y abre igual, y ocupa menos", () => {
+    const box = new SecretBox(MASTER);
+    const secreto = Buffer.alloc(3000, 7);
+    const caja = box.sealBytes(secreto, "linea|session|a");
+    expect(Buffer.from(box.openBytes(caja, "linea|session|a")).equals(secreto)).toBe(true);
+    // Versión, nonce y etiqueta; nada de un tercio de más por el base64.
+    expect(caja.byteLength).toBe(3000 + 1 + 12 + 16);
+  });
+
+  it("una caja binaria no vale en el sitio de otra", () => {
+    // Quien pudiera escribir en la base cambiaría una sesión por otra sin
+    // necesitar la clave, y cada una se abriría bien por su lado.
+    const box = new SecretBox(MASTER);
+    const caja = box.sealBytes(Buffer.from("de la a"), "linea|session|a");
+    expect(() => box.openBytes(caja, "linea|session|b")).toThrow(SecretBoxError);
+    expect(() => box.openBytes(caja.subarray(0, 10), "linea|session|a")).toThrow(/formato desconocido/);
+  });
+
   it("compara secretos en tiempo constante", () => {
     expect(secretsEqual("abc", "abc")).toBe(true);
     expect(secretsEqual("abc", "abd")).toBe(false);

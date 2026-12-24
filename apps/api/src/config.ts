@@ -53,7 +53,7 @@ export const Config = z.object({
    * quiere una decisión explícita.
    */
   /**
-   * Entregar webhooks dentro de la API.
+   * Entregar webhooks y hacer el mantenimiento dentro de la API.
    *
    * Cómodo para un despliegue de un solo proceso. Con tráfico conviene
    * apagarlo y levantar `@omni/worker` aparte: una ráfaga de reintentos
@@ -63,6 +63,16 @@ export const Config = z.object({
    * es quien tiene los sockets, y ningún otro proceso puede sustituirlo.
    */
   RUN_WORKERS_IN_API: envBoolean(true),
+  /**
+   * Por dónde viajan los eventos en vivo.
+   *
+   * `local`: dentro del proceso. Quien ingiere los mensajes y quien tiene
+   * abiertos los sockets del panel son el mismo, así que no hace falta más. Con
+   * `postgres` cada evento pasa además por la base (`LISTEN`/`NOTIFY`) para que
+   * lo vean otros procesos: es una escritura al disco por evento, y solo tiene
+   * sentido si hay otro proceso escuchando.
+   */
+  EVENT_BUS: z.enum(["local", "postgres"]).default("local"),
   /** Transporte Baileys. Cliente NO oficial: ver el aviso del README. */
   WHATSAPP_BAILEYS_ENABLED: envBoolean(true),
   /** Transporte oficial de Meta. Sin riesgo de baneo y sin coste por línea. */

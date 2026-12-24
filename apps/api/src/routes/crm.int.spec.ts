@@ -133,6 +133,25 @@ run("conversaciones", () => {
     expect(data.filter((c) => c.chatId === CHAT)).toHaveLength(1);
   });
 
+  it("nuestra primera respuesta queda apuntada, y la segunda no la mueve", async () => {
+    // Es cuánto se tarda en contestar. No se apuntaba nunca, y el fallo se callaba.
+    const primera = async (): Promise<string | null> => {
+      const { data } = await j<{ data: { chatId: string; firstReplyAt: string | null }[] }>(await llamar("/v1/conversations"));
+      return data.find((c) => c.chatId === CHAT)!.firstReplyAt;
+    };
+    const responder = async (text: string): Promise<void> => {
+      await llamar(`/v1/lines/${LINE}/messages`, { method: "POST", body: JSON.stringify({ to: CONTACTO, text }) });
+      await esperar(async () => (await salientes()).includes(text), "la respuesta sale");
+    };
+    expect(await primera()).toBeNull();
+    await responder("dime");
+    await esperar(async () => await primera() !== null, "queda apuntada");
+    const apuntada = await primera();
+    await responder("¿sigues ahí?");
+    await new Promise((r) => setTimeout(r, 300));
+    expect(await primera()).toBe(apuntada);
+  });
+
   it("resolverla deja fecha, y reabrirla la quita", async () => {
     const { data } = await j<{ data: { id: string }[] }>(await llamar("/v1/conversations"));
     const id = data[0]!.id;

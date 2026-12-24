@@ -20,6 +20,9 @@ interface Job {
   claimed: boolean;
 }
 
+/** La partición es de cada cola: la misma clave en dos colas no se estorba. */
+const particionDe = (job: Job): string => `${job.queue}\u0000${job.partitionKey}`;
+
 /**
  * Cola en memoria. Es el driver del perfil sin dependencias y el que usan las
  * pruebas unitarias; implementa la MISMA semántica que el de Postgres —orden
@@ -75,7 +78,7 @@ export class MemoryJobQueue implements JobQueue {
         void this.#run(job, handler as JobHandler<unknown>, opts).finally(() => {
           running--;
           job.claimed = false;
-          if (job.partitionKey) this.#busyPartitions.delete(job.partitionKey);
+          if (job.partitionKey) this.#busyPartitions.delete(particionDe(job));
         });
       }
     };
@@ -101,8 +104,8 @@ export class MemoryJobQueue implements JobQueue {
       if (job.done || job.claimed || job.queue !== queue || job.runAt > now) continue;
       // Orden por partición: como mucho un trabajo vivo por clave.
       if (job.partitionKey) {
-        if (this.#busyPartitions.has(job.partitionKey)) continue;
-        this.#busyPartitions.add(job.partitionKey);
+        if (this.#busyPartitions.has(particionDe(job))) continue;
+        this.#busyPartitions.add(particionDe(job));
       }
       job.claimed = true;
       job.attempt++;

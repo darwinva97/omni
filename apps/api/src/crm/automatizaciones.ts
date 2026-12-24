@@ -1,7 +1,10 @@
 import { and, eq, inArray } from "drizzle-orm";
 import { MotorDeAutomatizacion, type Efectos, type RegistroDeDisparo } from "@omni/core";
 import { assertCapability } from "@omni/channels";
-import { parseAddress, type CallRecord, type EventEnvelope, type LineId, type Rule, type RuleContext, type Trigger } from "@omni/shared";
+import {
+  Memoria, parseAddress,
+  type CallRecord, type EventEnvelope, type LineId, type Rule, type RuleContext, type Trigger,
+} from "@omni/shared";
 import {
   automationRuleTable, automationRunTable,
   labelAssignmentTable, lineTable, messageTable, type Database,
@@ -50,11 +53,16 @@ const MARCA_SEGUNDOS = 300;
 export class Automatizaciones {
   readonly #deps: AutomatizacionesDeps;
   readonly #motor: MotorDeAutomatizacion;
+  /** Las reglas de cada disparo. Se preguntaban a la base con cada mensaje. */
+  readonly #reglas = new Memoria<Rule[]>({ maximo: 1000, vidaMs: 5_000 });
 
   constructor(deps: AutomatizacionesDeps) {
     this.#deps = deps;
     this.#motor = new MotorDeAutomatizacion({ efectos: this.#efectos() });
   }
+
+  /** Alguien cambió una regla: lo siguiente que llegue ya va con ella. */
+  olvidarReglas(): void { this.#reglas.olvidarTodo(); }
 
   /** Traduce un evento del sistema y ejecuta lo que corresponda. */
   async despachar(envelope: EventEnvelope): Promise<void> {
@@ -79,15 +87,14 @@ export class Automatizaciones {
   }
 
   async #reglasDe(orgId: string, trigger: Trigger, lineId: string): Promise<Rule[]> {
-    const filas = await this.#deps.db.select().from(automationRuleTable)
-      .where(and(
-        eq(automationRuleTable.orgId, orgId),
-        eq(automationRuleTable.trigger, trigger),
-        eq(automationRuleTable.enabled, true),
-      ));
-    return filas
-      .filter((f) => f.lineId === null || f.lineId === lineId)
-      .map((f) => ({
+    const todas = await this.#reglas.de(`${orgId}|${trigger}`, async () => {
+      const filas = await this.#deps.db.select().from(automationRuleTable)
+        .where(and(
+          eq(automationRuleTable.orgId, orgId),
+          eq(automationRuleTable.trigger, trigger),
+          eq(automationRuleTable.enabled, true),
+        ));
+      return filas.map((f) => ({
         id: f.id, orgId: f.orgId, name: f.name,
         trigger: f.trigger as Trigger,
         conditions: f.conditions as Rule["conditions"],
@@ -95,6 +102,8 @@ export class Automatizaciones {
         priority: f.priority, lineId: f.lineId, enabled: f.enabled,
         createdAt: f.createdAt,
       }));
+    });
+    return todas.filter((r) => r.lineId === null || r.lineId === lineId);
   }
 
   async #contexto(event: Trigger, e: EventEnvelope): Promise<RuleContext | null> {

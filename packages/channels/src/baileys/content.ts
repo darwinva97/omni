@@ -89,7 +89,8 @@ export function toBaileysContent(cmd: OutboundCommand): AnyMessageContent {
         poll: {
           name: input.poll!.question,
           values: [...input.poll!.options],
-          selectableCount: input.poll!.allowMultipleAnswers ? input.poll!.options.length : 1,
+          // Cero es «las que quieras», que es lo que manda la aplicación oficial.
+          selectableCount: input.poll!.allowMultipleAnswers ? 0 : 1,
         },
       };
 

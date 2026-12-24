@@ -48,14 +48,23 @@ function chatsDe(e: EventEnvelope): string[] {
     .filter((c): c is string => typeof c === "string" && c.length > 0);
 }
 
-export interface Suscripcion {
+export interface Filtro {
   /** Patrones de evento. Vacío = todos, igual que en los webhooks. */
   readonly events: readonly string[];
   /** Líneas concretas. Vacío = todas las que la credencial alcance. */
   readonly lines: readonly string[];
 }
 
-export const SUSCRIPCION_TODO: Suscripcion = { events: [], lines: [] };
+/**
+ * Lo que quiere una conexión: basta con que pase UNO de sus filtros.
+ *
+ * Son varios porque una pantalla quiere cosas distintas de sitios distintos: los
+ * mensajes de la línea que mira y las caídas de todas. Con un filtro solo hacía
+ * falta un socket por cada cosa, o recibirlo todo.
+ */
+export type Suscripcion = readonly Filtro[];
+
+export const SUSCRIPCION_TODO: Suscripcion = [{ events: [], lines: [] }];
 
 /**
  * Tema del bus por el que se avisa de que el acceso de una persona cambió: se
@@ -73,8 +82,41 @@ export interface CambioDeAcceso {
 }
 
 export function pasaSuscripcion(s: Suscripcion, e: EventEnvelope): boolean {
-  if (s.lines.length > 0 && !s.lines.includes(e.lineId)) return false;
-  return matchesAny(e.event, s.events);
+  return s.some((f) => (f.lines.length === 0 || f.lines.includes(e.lineId)) && matchesAny(e.event, f.events));
+}
+
+/** Lo que el reparto necesita de un socket. */
+export interface Canal {
+  enviar(texto: string): void;
+  cerrar?(codigo: number, motivo: string): void;
+  /** Un latido del protocolo. Quien conteste llama a `vivo`. */
+  latir?(): void;
+  /** Bytes que el socket tiene en cola sin haber salido. */
+  porSalir?(): number;
+}
+
+/** El acceso de esa persona cambió: que vuelva a entrar con un billete nuevo. */
+export const CIERRE_ACCESO = 4001;
+/** Iba tan retrasada que ya no se le puede poner al día: que vuelva a empezar. */
+export const CIERRE_LENTA = 4008;
+
+/**
+ * Cuánto puede tener en cola una conexión antes de cerrarla.
+ *
+ * Lo que no sale se queda en la memoria de ESTE proceso. Un portátil dormido
+ * con la conexión a medio morir acumulaba todo lo que pasara en la
+ * organización. Al reconectar, el panel pide lo que se perdió.
+ */
+const MAX_POR_SALIR = 4 * 1024 * 1024;
+
+/** Cada cuánto se comprueba que hay alguien al otro lado. */
+const LATIDO_MS = 30_000;
+
+interface Conexion {
+  readonly ticket: TicketPayload;
+  readonly canal: Canal;
+  suscripcion: Suscripcion;
+  viva: boolean;
 }
 
 /**
@@ -86,43 +128,36 @@ export function pasaSuscripcion(s: Suscripcion, e: EventEnvelope): boolean {
  */
 export class RealtimeGateway {
   readonly #bus: Bus;
-  readonly #conexiones = new Map<string, {
-    ticket: TicketPayload;
-    suscripcion: Suscripcion;
-    enviar: (texto: string) => void;
-    cerrar: () => void;
-  }>();
-  readonly #porOrg = new Map<string, { n: number; off: () => Promise<void> }>();
+  readonly #conexiones = new Map<string, Conexion>();
+  /** La suscripción es una promesa: dos conexiones a la vez comparten la misma. */
+  readonly #porOrg = new Map<string, { n: number; off: Promise<() => Promise<void>> }>();
+  readonly #latido: NodeJS.Timeout;
 
-  constructor(bus: Bus) {
+  constructor(bus: Bus, { latidoMs = LATIDO_MS }: { latidoMs?: number } = {}) {
     this.#bus = bus;
+    this.#latido = setInterval(() => { this.#latir(); }, latidoMs);
+    this.#latido.unref();
   }
 
   get conexionesAbiertas(): number {
     return this.#conexiones.size;
   }
 
-  async añadir(
-    id: string, ticket: TicketPayload, enviar: (texto: string) => void,
-    cerrar: () => void = () => {},
-  ): Promise<void> {
-    this.#conexiones.set(id, { ticket, suscripcion: SUSCRIPCION_TODO, enviar, cerrar });
-
-    const existente = this.#porOrg.get(ticket.orgId);
+  async añadir(id: string, ticket: TicketPayload, canal: Canal): Promise<void> {
+    this.#conexiones.set(id, { ticket, canal, suscripcion: SUSCRIPCION_TODO, viva: true });
+    const { orgId } = ticket;
+    const existente = this.#porOrg.get(orgId);
     if (existente) {
       existente.n++;
+      await existente.off;
       return;
     }
-    const offEventos = await this.#bus.subscribe<EventEnvelope>(`org:${ticket.orgId}`, (e) => {
-      this.#repartir(e);
-    });
-    const offAcceso = await this.#bus.subscribe<CambioDeAcceso>(temaDeAcceso(ticket.orgId), (c) => {
-      this.#expulsar(ticket.orgId, c.userId);
-    });
-    const off = async (): Promise<void> => {
-      await Promise.all([offEventos(), offAcceso()]);
-    };
-    this.#porOrg.set(ticket.orgId, { n: 1, off });
+    const off = Promise.all([
+      this.#bus.subscribe<EventEnvelope>(`org:${orgId}`, (e) => { this.#repartir(e); }),
+      this.#bus.subscribe<CambioDeAcceso>(temaDeAcceso(orgId), (c) => { this.#expulsar(orgId, c.userId); }),
+    ]).then((bajas) => async () => { await Promise.all(bajas.map((baja) => baja())); });
+    this.#porOrg.set(orgId, { n: 1, off });
+    await off;
   }
 
   /**
@@ -131,22 +166,18 @@ export class RealtimeGateway {
    * alcance de ahora —o un 401 si ya no está en el equipo—.
    */
   #expulsar(orgId: string, userId: string): void {
-    for (const [id, conexion] of this.#conexiones) {
-      if (conexion.ticket.orgId !== orgId || conexion.ticket.userId !== userId) continue;
-      this.#conexiones.delete(id);
-      try {
-        conexion.cerrar();
-      } catch {
-        // Ya estaba cerrado: lo que importa es que no reciba más.
-      }
-      const org = this.#porOrg.get(orgId);
-      if (org) org.n--;
+    for (const [id, { ticket }] of this.#conexiones) {
+      if (ticket.orgId === orgId && ticket.userId === userId) this.#echar(id, CIERRE_ACCESO, "acceso cambiado");
     }
-    const org = this.#porOrg.get(orgId);
-    if (org && org.n <= 0) {
-      this.#porOrg.delete(orgId);
-      void org.off().catch(() => {});
-    }
+  }
+
+  #echar(id: string, codigo: number, motivo: string): void {
+    const canal = this.#conexiones.get(id)?.canal;
+    // Primero fuera de la lista: lo que importa es que no reciba más.
+    void this.quitar(id);
+    try {
+      canal?.cerrar?.(codigo, motivo);
+    } catch { /* ya estaba cerrado */ }
   }
 
   async quitar(id: string): Promise<void> {
@@ -154,27 +185,51 @@ export class RealtimeGateway {
     if (!conexion) return;
     this.#conexiones.delete(id);
 
-    const org = this.#porOrg.get(conexion.ticket.orgId);
-    if (!org) return;
-    org.n--;
-    if (org.n <= 0) {
-      this.#porOrg.delete(conexion.ticket.orgId);
-      await org.off().catch(() => {});
-    }
+    const { orgId } = conexion.ticket;
+    const org = this.#porOrg.get(orgId);
+    if (!org || --org.n > 0) return;
+    this.#porOrg.delete(orgId);
+    await org.off.then((off) => off()).catch(() => {});
   }
 
   suscribir(id: string, suscripcion: Suscripcion): void {
     const conexion = this.#conexiones.get(id);
-    if (conexion) this.#conexiones.set(id, { ...conexion, suscripcion });
+    if (conexion) conexion.suscripcion = suscripcion;
+  }
+
+  /** Ha dado señales de vida: un latido contestado o un mensaje. */
+  vivo(id: string): void {
+    const conexion = this.#conexiones.get(id);
+    if (conexion) conexion.viva = true;
+  }
+
+  /**
+   * Un socket cuyo otro lado desapareció sin despedirse —una tapa que se
+   * cierra, un cambio de red— sigue pareciendo abierto durante horas. Quien no
+   * contesta a un latido antes del siguiente se da por ido.
+   */
+  #latir(): void {
+    for (const [id, conexion] of this.#conexiones) {
+      if (!conexion.canal.latir) continue;
+      if (!conexion.viva) { this.#echar(id, CIERRE_LENTA, "sin respuesta"); continue; }
+      conexion.viva = false;
+      try { conexion.canal.latir(); } catch { this.#echar(id, CIERRE_LENTA, "sin respuesta"); }
+    }
   }
 
   #repartir(e: EventEnvelope): void {
-    const texto = JSON.stringify({ type: "event", event: e.event, lineId: e.lineId, timestamp: e.timestamp, data: e.data });
-    for (const conexion of this.#conexiones.values()) {
-      if (!visibleFor(conexion.ticket, e)) continue;
-      if (!pasaSuscripcion(conexion.suscripcion, e)) continue;
+    // Se convierte a texto UNA vez, y solo si alguien lo quiere: casi todo lo
+    // que pasa es de chats que nadie está mirando.
+    let texto: string | null = null;
+    for (const [id, { ticket, suscripcion, canal }] of this.#conexiones) {
+      if (!pasaSuscripcion(suscripcion, e) || !visibleFor(ticket, e)) continue;
+      if ((canal.porSalir?.() ?? 0) > MAX_POR_SALIR) {
+        this.#echar(id, CIERRE_LENTA, "demasiado retraso");
+        continue;
+      }
+      texto ??= JSON.stringify({ type: "event", event: e.event, lineId: e.lineId, timestamp: e.timestamp, data: e.data });
       try {
-        conexion.enviar(texto);
+        canal.enviar(texto);
       } catch {
         // Una conexión rota no puede impedir que el resto reciba.
       }
@@ -182,9 +237,11 @@ export class RealtimeGateway {
   }
 
   async cerrar(): Promise<void> {
-    for (const org of this.#porOrg.values()) await org.off().catch(() => {});
+    clearInterval(this.#latido);
+    const orgs = [...this.#porOrg.values()];
     this.#porOrg.clear();
     this.#conexiones.clear();
+    await Promise.all(orgs.map((org) => org.off.then((off) => off()).catch(() => {})));
   }
 }
 
@@ -196,15 +253,33 @@ export class RealtimeGateway {
  * socket no da gratis.
  */
 export type MensajeCliente =
-  | { type: "subscribe"; events?: string[]; lines?: string[] }
+  | { type: "subscribe"; filters: Suscripcion }
   | { type: "ping" };
 
+const textos = (v: unknown): string[] =>
+  Array.isArray(v) ? v.filter((x): x is string => typeof x === "string").slice(0, 200) : [];
+const filtroDe = (v: unknown): Filtro => {
+  const { events, lines } = (v ?? {}) as { events?: unknown; lines?: unknown };
+  return { events: textos(events), lines: textos(lines) };
+};
+
+/**
+ * Lee lo que manda el cliente, o `null` si no se entiende.
+ *
+ * Una suscripción va con `filters`, varios, o con `events` y `lines` sueltos,
+ * que es uno.
+ */
 export function parseMensajeCliente(crudo: string): MensajeCliente | null {
+  let m: { type?: unknown; filters?: unknown } | null;
   try {
-    const m = JSON.parse(crudo) as MensajeCliente;
-    if (m.type === "subscribe" || m.type === "ping") return m;
-    return null;
+    m = JSON.parse(crudo) as typeof m;
   } catch {
     return null;
   }
+  if (m?.type === "ping") return { type: "ping" };
+  if (m?.type !== "subscribe") return null;
+  return {
+    type: "subscribe",
+    filters: Array.isArray(m.filters) ? m.filters.slice(0, 20).map(filtroDe) : [filtroDe(m)],
+  };
 }
