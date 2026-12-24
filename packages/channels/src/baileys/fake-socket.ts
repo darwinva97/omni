@@ -34,6 +34,8 @@ export interface FakeSocketControl {
   consultasDeGrupo: number;
   /** Lo que se le ha pedido al teléfono de su historial: cuántos, desde qué mensaje y su hora. */
   readonly historial: { count: number; key: WAMessageKey; at: number }[];
+  /** Los ajustes que se han traído de WhatsApp: qué colecciones, y si era la primera carga. */
+  readonly ajustesTraidos: { colecciones: readonly string[]; primera: boolean }[];
   /** El mapa LID → teléfono que guarda la sesión. */
   readonly parejas: Map<string, string>;
   readonly groupUpdates: { jid: string; subject?: string; description?: string }[];
@@ -64,6 +66,7 @@ export function createFakeSocket(
     grupo: {},
     consultasDeGrupo: 0,
     historial: [],
+    ajustesTraidos: [],
     parejas: new Map(),
     groupUpdates: [],
     groupLeaves: [],
@@ -243,6 +246,9 @@ export function createFakeSocket(
     newsletterFollow: async (jid: string) => { control.newsletterSeguidos.push(jid); },
     newsletterUnfollow: async (jid: string) => { control.newsletterDejados.push(jid); },
     rejectCall: async () => {},
+    resyncAppState: async (colecciones: readonly string[], primera: boolean) => {
+      control.ajustesTraidos.push({ colecciones, primera });
+    },
     fetchMessageHistory: async (count: number, key: WAMessageKey, at: number) => {
       control.historial.push({ count, key, at });
       return "ok";

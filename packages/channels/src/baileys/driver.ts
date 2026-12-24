@@ -19,6 +19,7 @@ import {
   type LineStatus, type MessageTarget, type NewsletterMetadata, type OrderDetails, type Product, type ProductInput, type OutboundCommand, type SendReceipt,
 } from "../port.js";
 import { ackToState, estadoDeRecibo, horaDeRecibo } from "./acuses.js";
+import { Ajustes } from "./ajustes.js";
 import { abrirCifrado, esCifrado, fotoDe, leerALaVista, type Hecho, type HechoDeRetirada } from "./anexos.js";
 import { BlobAuthStore } from "./auth-store.js";
 import { claveDe, deterministicMessageId, esYo, mensajeGuardado, normalizeKey, type Yo } from "./claves.js";
@@ -137,6 +138,8 @@ interface LineRuntime {
   readonly sinAbrir: MapaAcotado<string, WAMessage["messageTimestamp"]>;
   /** La puesta al día del socket actual. Ver `pendientes.ts`. */
   pendientes: Pendientes | null;
+  /** Archivado, silenciado y fijado, al día con el teléfono. Ver `ajustes.ts`. */
+  readonly ajustes: Ajustes;
 }
 
 export type SocketFactory = (opts: Parameters<typeof makeWASocket>[0]) => WASocket;
@@ -184,6 +187,8 @@ export interface BaileysOptions {
    * Bajarlo a 0 hace que vuelva enseguida y haya que sondear el estado.
    */
   readonly linkWaitMs?: number;
+  /** Cuánto se espera antes de poner al día los ajustes y pedir las claves que falten. Ver `ajustes.ts`. */
+  readonly ajustesMs?: number;
 }
 
 export class BaileysDriver extends EventEmitterBase implements ChannelDriver {
@@ -198,6 +203,7 @@ export class BaileysDriver extends EventEmitterBase implements ChannelDriver {
   #version: { valor: [number, number, number]; hasta: number } | null = null;
   readonly #credsDebounceMs: number;
   readonly #linkWaitMs: number;
+  readonly #ajustesMs: number | undefined;
   readonly #logger: RegistroBaileys | null;
 
   constructor(opts: BaileysOptions = {}) {
@@ -211,6 +217,7 @@ export class BaileysDriver extends EventEmitterBase implements ChannelDriver {
     this.#maxAttempts = opts.maxReconnectAttempts ?? 5;
     this.#credsDebounceMs = opts.credsDebounceMs ?? 1000;
     this.#linkWaitMs = opts.linkWaitMs ?? 8000;
+    this.#ajustesMs = opts.ajustesMs;
     this.#logger = opts.logger ?? null;
   }
 
@@ -295,7 +302,13 @@ export class BaileysDriver extends EventEmitterBase implements ChannelDriver {
       huerfanos: existente?.huerfanos ?? new MapaAcotado(500),
       sinAbrir: existente?.sinAbrir ?? new MapaAcotado(50_000),
       pendientes: null,
+      ajustes: new Ajustes({
+        tengo: (id) => store.tieneClaveDeAjustes(id),
+        ...(this.#ajustesMs !== undefined ? { esperaMs: this.#ajustesMs } : {}),
+        avisar: (detalle, msg) => this.#logger?.info({ lineId: req.lineId, ...detalle }, msg),
+      }),
     };
+    store.siFaltaClave((id) => { line.ajustes.falta(id); });
     this.#lines.set(req.lineId, line);
 
     await this.#open(req.lineId, line, req.config);
@@ -394,6 +407,7 @@ export class BaileysDriver extends EventEmitterBase implements ChannelDriver {
 
     ev.on("creds.update", () => {
       line.store.markCredsUpdated(socket.authState.creds);
+      line.ajustes.revisar();
     });
 
     ev.on("connection.update", (update) => {
@@ -682,6 +696,7 @@ export class BaileysDriver extends EventEmitterBase implements ChannelDriver {
 
     if (update.connection === "open") {
       line.attempts = 0;
+      line.ajustes.abierta(socket);
       const yo = tryParseAddress(socket.user?.id ?? "");
       line.status = {
         state: "connected", self: yo ?? parseAddress("0@s.whatsapp.net"),
@@ -694,6 +709,7 @@ export class BaileysDriver extends EventEmitterBase implements ChannelDriver {
 
     if (update.connection === "close") {
       line.pendientes?.parar();
+      line.ajustes.cerrada();
       const code = (update.lastDisconnect?.error as Boom | undefined)?.output?.statusCode;
 
       /*
@@ -783,6 +799,7 @@ export class BaileysDriver extends EventEmitterBase implements ChannelDriver {
     if (line.enLinea) clearTimeout(line.enLinea.temporizador);
     line.enLinea = null;
     line.pendientes?.parar();
+    line.ajustes.cerrada();
     try {
       line.socket?.end(undefined);
     } catch { /* ya estaba cerrado */ }

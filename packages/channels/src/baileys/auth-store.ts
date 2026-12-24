@@ -67,6 +67,7 @@ export class BlobAuthStore {
   #creds: AuthenticationCreds;
   readonly #keys: KeyStore;
   #alCambiar: () => void;
+  #alFaltar: (id: string) => void = () => {};
 
   /** Claves tocadas desde el último guardado, por tipo. */
   readonly #tocadas = new Map<string, Set<string>>();
@@ -134,6 +135,15 @@ export class BlobAuthStore {
     this.#alCambiar = onChange;
   }
 
+  /** A quién avisar de cada clave de los ajustes que Baileys busca y no está. Ver `ajustes.ts`. */
+  siFaltaClave(avisar: (id: string) => void): void {
+    this.#alFaltar = avisar;
+  }
+
+  tieneClaveDeAjustes(id: string): boolean {
+    return this.#keys["app-state-sync-key"]?.[id] !== undefined;
+  }
+
   /** El estado ENTERO en un blob. Para quien no sepa guardar clave a clave. */
   serialize(): Uint8Array {
     const payload: Serialized = { version: 1, creds: this.#creds, keys: this.#keys };
@@ -196,6 +206,8 @@ export class BlobAuthStore {
               value = proto.Message.AppStateSyncKeyData.fromObject(value as object);
             }
             if (value !== undefined) out[id] = value as SignalDataTypeMap[T];
+            // `id.1`, `id.2`… son versiones anteriores de la misma: lo normal es que no estén.
+            else if (type === "app-state-sync-key" && !id.includes(".")) this.#alFaltar(id);
           }
           return out;
         },
