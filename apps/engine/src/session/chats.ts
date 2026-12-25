@@ -60,9 +60,9 @@ export class Chats {
    * campos tocados, y escribir los ausentes como nulos borraría lo que hay.
    */
   async cambio(e: EventEnvelope): Promise<EventEnvelope | null> {
-    const d = e.data as {
+    const { countedAt, ...d } = e.data as {
       chat?: string; archived?: boolean; pinned?: boolean; mutedUntil?: number | null;
-      unreadCount?: number; markedUnread?: boolean; ephemeral?: number | null;
+      unreadCount?: number; countedAt?: number; markedUnread?: boolean; ephemeral?: number | null;
     };
     const chat = await this.#direccion(e.lineId, d.chat);
     if (!chat) return null;
@@ -71,19 +71,30 @@ export class Chats {
       ...(d.archived !== undefined ? { archived: d.archived } : {}),
       ...(d.pinned !== undefined ? { pinned: d.pinned } : {}),
       ...(d.mutedUntil !== undefined ? { muteUntil: d.mutedUntil ? new Date(d.mutedUntil) : null } : {}),
-      ...(d.unreadCount !== undefined ? { unreadCount: Math.max(0, d.unreadCount) } : {}),
       ...(d.ephemeral !== undefined ? { ephemeralSeconds: Number(d.ephemeral ?? 0) } : {}),
     };
     const distinto: SQL[] = Object.entries(cambios).map(([campo, valor]) => {
       const columna = chatTable[campo as keyof typeof cambios];
       return sql`${columna} IS DISTINCT FROM ${valor === null ? null : sql.param(valor, columna)}`;
     });
+    /*
+     * Al enlazar, el teléfono dice cuántos hay sin leer hasta el último mensaje
+     * que conocía (`countedAt`). Lo recibido después no lo contó, y se suma.
+     */
+    const contados = d.unreadCount === undefined ? null : sql`${Math.max(0, d.unreadCount)}::integer`;
+    const total = contados && countedAt !== undefined
+      ? sql`${contados} + (
+          SELECT count(*)::integer FROM ${messageTable} m
+          WHERE m.line_id = ${e.lineId} AND m.chat_id = ${chat} AND NOT m.from_me AND m.kind <> 'notice'
+            AND m."timestamp" > ${new Date(countedAt).toISOString()}::timestamptz)`
+      : contados;
     // «Marcar como no leído» no dice cuántos: enciende el globo si está apagado.
-    if (d.markedUnread) distinto.push(sql`${chatTable.unreadCount} = 0`);
+    const sinLeer = d.markedUnread ? sql`GREATEST(${total ?? chatTable.unreadCount}, 1)` : total;
+    if (sinLeer) distinto.push(sql`${chatTable.unreadCount} IS DISTINCT FROM (${sinLeer})`);
     if (distinto.length === 0) return null;
 
     const [fila] = await this.#db.update(chatTable)
-      .set({ ...cambios, ...(d.markedUnread ? { unreadCount: sql`GREATEST(${chatTable.unreadCount}, 1)` } : {}) })
+      .set({ ...cambios, ...(sinLeer ? { unreadCount: sql`(${sinLeer})` } : {}) })
       .where(and(eq(chatTable.lineId, e.lineId), eq(chatTable.address, chat), sql`(${sql.join(distinto, sql` OR `)})`))
       .returning({ unreadCount: chatTable.unreadCount });
     if (!fila) return null;
@@ -91,7 +102,7 @@ export class Chats {
       ...e,
       data: {
         ...d, chatId: chat,
-        ...(d.unreadCount !== undefined || d.markedUnread ? { unreadCount: fila.unreadCount } : {}),
+        ...(sinLeer ? { unreadCount: fila.unreadCount } : {}),
       },
     };
   }

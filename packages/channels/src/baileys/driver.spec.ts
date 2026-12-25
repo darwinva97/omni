@@ -1113,6 +1113,30 @@ describe("no leídos y cambios de un chat", () => {
     expect(await cambio({ pinned: null })).toEqual([{ chat: ANA.lid, pinned: false }]);
     expect(await cambio({ ephemeralExpiration: 86400 })).toEqual([{ chat: ANA.lid, ephemeral: 86400 }]);
   });
+
+  it("al enlazar, el historial trae cuántos hay en el teléfono: cada chat, la primera vez que sale", async () => {
+    const { fake, eventos } = await conectado(YO);
+    const trozo = (syncType: number, chats: object[]): void => {
+      fake.emitRaw("messaging-history.set", { syncType, contacts: [], messages: [], chats });
+    };
+    const hasta = 1_800_000_000;
+    trozo(0, [
+      { id: ANA.lid, unreadCount: 3, conversationTimestamp: hasta },
+      { id: LUIS.lid, unreadCount: 0, markedAsUnread: true },
+      // Lo que no dice no es un cero.
+      { id: GRUPO, unreadCount: null },
+    ]);
+    // Los trozos siguientes repiten chats, y mientras llegan se pueden haber leído.
+    trozo(3, [{ id: ANA.lid, unreadCount: 3, conversationTimestamp: hasta }, { id: GRUPO, unreadCount: 0 }]);
+    // Lo que se le pide de más atrás no habla de cómo está ahora.
+    trozo(6, [{ id: LUIS.pn, unreadCount: 0 }]);
+    await reposo(eventos);
+    expect(datos(eventos, "chat.updated")).toEqual([
+      { chat: ANA.lid, unreadCount: 3, countedAt: hasta * 1000 },
+      { chat: LUIS.lid, unreadCount: 0, markedUnread: true },
+      { chat: GRUPO, unreadCount: 0 },
+    ]);
+  });
 });
 
 describe("al apagar", () => {

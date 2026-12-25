@@ -736,6 +736,38 @@ run("mensajes", () => {
     expect(eventos).toHaveLength(2);
   });
 
+  it("al volver a enlazar, sin leer queda lo que dice el teléfono y lo que llegue después", async () => {
+    // Cuando se cortó había tres. Allí se leyeron, y llegaron dos más.
+    const seg = Math.floor(T0 / 1000);
+    for (let i = 0; i < 3; i++) await llegan(ana.mensaje(YO, ana.lid, `S${i}`, { conversation: "antes" }, { segundos: seg + i }));
+    await llegan(luis.mensaje(YO, GRUPO, "SG", { conversation: "leído en el teléfono" }, { segundos: seg }));
+    expect([(await chat(ana.lid))!.unreadCount, (await chat(GRUPO))!.unreadCount]).toEqual([3, 1]);
+    // Mientras viene el historial entra otro en vivo, y le contestamos a otra persona.
+    await llegan(ana.mensaje(YO, ana.lid, "VIVO", { conversation: "¿sigues?" }, { segundos: seg + 900 }));
+    eventos.length = 0;
+
+    fake.emitRaw("messaging-history.set", { syncType: 0, contacts: [], messages: [
+      { key: { id: "S8", remoteJid: ana.pn, fromMe: false }, message: { conversation: "ocho" }, messageTimestamp: seg + 800 },
+      { key: { id: "S7", remoteJid: ana.pn, fromMe: false }, message: { conversation: "siete" }, messageTimestamp: seg + 700 },
+      { key: { id: "E1", remoteJid: eva.lid, fromMe: false }, message: { conversation: "no se ha abierto" }, messageTimestamp: seg + 600 },
+    ], chats: [
+      // Por el teléfono de Ana: su chat está abierto por el LID.
+      { id: ana.pn, unreadCount: 2, conversationTimestamp: seg + 800 },
+      { id: GRUPO, unreadCount: 0, conversationTimestamp: seg },
+      { id: eva.lid, unreadCount: 1, conversationTimestamp: seg + 600 },
+      { id: "51900000001@s.whatsapp.net", unreadCount: 4 },
+    ] });
+    await quieto();
+    expect([(await chat(ana.lid))!.unreadCount, (await chat(GRUPO))!.unreadCount, (await chat(eva.lid))!.unreadCount]).toEqual([3, 0, 1]);
+    // De un chat que aquí no existe no se abre uno vacío, y a la lista solo va lo que cambia.
+    expect(await chat("51900000001@s.whatsapp.net")).toBeUndefined();
+    const avisos = de<{ chatId: string }>("chat.updated").sort((a, b) => a.chatId.localeCompare(b.chatId));
+    expect(avisos).toEqual([
+      { chat: GRUPO, chatId: GRUPO, unreadCount: 0 }, { chat: ana.pn, chatId: ana.lid, unreadCount: 3 },
+      { chat: eva.lid, chatId: eva.lid, unreadCount: 1 },
+    ]);
+  });
+
   it("lo que se pide de más atrás se pide desde el más antiguo que hay, y entra", async () => {
     const seg = Math.floor(T0 / 1000);
     await llegan(luis.mensaje(YO, GRUPO, "B1", { conversation: "el primero de aquí" }, { segundos: seg }),

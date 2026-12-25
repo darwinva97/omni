@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { Boom } from "@hapi/boom";
 import makeWASocket, {
-  type Contact as Contacto, type GroupMetadata as MetadatosDeGrupo,
+  type Chat, type Contact as Contacto, type GroupMetadata as MetadatosDeGrupo,
   Browsers, DisconnectReason, downloadMediaMessage,
   fetchLatestBaileysVersion, fetchLatestWaWebVersion, generateMessageIDV2, getMessageSecret, isJidGroup,
   isJidNewsletter, isJidStatusBroadcast, jidNormalizedUser, messageSecretCrypto, normalizeMessageContent, proto,
@@ -136,6 +136,8 @@ interface LineRuntime {
   readonly huerfanos: MapaAcotado<string, WAMessage[]>;
   /** De los que no se pudieron descifrar, su hora. La copia que se pide viene con la de ahora. */
   readonly sinAbrir: MapaAcotado<string, WAMessage["messageTimestamp"]>;
+  /** Los chats de los que el teléfono ya ha dicho, en este enlace, cuántos hay sin leer. */
+  readonly contados: Set<string>;
   /** La puesta al día del socket actual. Ver `pendientes.ts`. */
   pendientes: Pendientes | null;
   /** Archivado, silenciado y fijado, al día con el teléfono. Ver `ajustes.ts`. */
@@ -301,6 +303,7 @@ export class BaileysDriver extends EventEmitterBase implements ChannelDriver {
       originales: new MapaAcotado(64),
       huerfanos: existente?.huerfanos ?? new MapaAcotado(500),
       sinAbrir: existente?.sinAbrir ?? new MapaAcotado(50_000),
+      contados: new Set(),
       pendientes: null,
       ajustes: new Ajustes({
         tengo: (id) => store.tieneClaveDeAjustes(id),
@@ -598,12 +601,12 @@ export class BaileysDriver extends EventEmitterBase implements ChannelDriver {
      * se corrigen sus reacciones y sus votos, que vienen COMO ESTÁN en el
      * teléfono. Va detrás de la agenda, que es la que dice qué LID es de quién.
      */
-    ev.on("messaging-history.set", ({ contacts, lidPnMappings, messages, syncType }) => {
+    ev.on("messaging-history.set", ({ chats, contacts, lidPnMappings, messages, syncType }) => {
       anotarAgenda(contacts ?? [], lidPnMappings ?? []);
       const { reconcile } = line.req;
-      if (!reconcile) return;
+      const requested = syncType === proto.HistorySync.HistorySyncType.ON_DEMAND;
       const yo = this.#yo(line);
-      const fotos = (messages ?? []).flatMap((m) => {
+      const fotos = !reconcile ? [] : (messages ?? []).flatMap((m) => {
         // En el historial, quién escribió en un grupo va fuera de la clave.
         if (m.participant && !m.key.participant) m.key.participant = m.participant;
         const foto = fotoDe(m, yo);
@@ -611,8 +614,26 @@ export class BaileysDriver extends EventEmitterBase implements ChannelDriver {
         return foto || message
           ? [{ id: m.key.id!, chat: m.key.remoteJid!, ...foto, ...(message ? { message } : {}) }] : [];
       });
-      const requested = syncType === proto.HistorySync.HistorySyncType.ON_DEMAND;
-      if (fotos.length > 0) void line.agenda.encolar(() => reconcile(fotos, { requested }));
+      if (fotos.length > 0) void line.agenda.encolar(() => reconcile!(fotos, { requested }));
+
+      /*
+       * Y cuántos hay sin leer, que el teléfono lo trae contado. Sin eso, lo
+       * leído allí mientras la línea no estaba seguía aquí pendiente, y lo que
+       * llegó y nadie ha abierto salía como leído. Detrás de los mensajes, para
+       * que su chat ya exista. De cada chat vale la primera vez: los trozos
+       * siguientes lo repiten, y entretanto se puede haber leído.
+       */
+      if (requested) return;
+      const cuentas = (chats ?? []).flatMap((c) => {
+        const cuenta = c.id && !line.contados.has(c.id) ? sinLeerDelHistorial(c) : null;
+        if (!cuenta) return [];
+        line.contados.add(c.id!);
+        return [{ chat: c.id!, ...cuenta }];
+      });
+      if (cuentas.length > 0) {
+        void line.agenda.encolar(() => procesarPorLotes(
+          cuentas, (c) => this.emit("chat.updated", line.orgId, lineId, c)));
+      }
     });
 
     /*
@@ -1865,6 +1886,23 @@ async function guardarCredenciales(req: ConnectRequest, store: BlobAuthStore): P
 function sinLeer(n: number | null | undefined): { unreadCount?: number; markedUnread?: boolean } {
   if (n === 0) return { unreadCount: 0 };
   return n === -1 ? { markedUnread: true } : {};
+}
+
+/**
+ * Lo mismo, en un chat del historial: ahí SÍ es un contador, el del teléfono.
+ *
+ * `countedAt` es el último mensaje que conocía al contar. Lo que llega después
+ * entra en vivo, y hay que sumárselo.
+ */
+function sinLeerDelHistorial(c: Partial<Chat>): { unreadCount: number; countedAt?: number; markedUnread?: true } | null {
+  const n = c.unreadCount;
+  if (typeof n !== "number" || n < 0) return null;
+  const hasta = Number(c.conversationTimestamp ?? 0) * 1000;
+  return {
+    unreadCount: n,
+    ...(hasta > 0 ? { countedAt: hasta } : {}),
+    ...(n === 0 && c.markedAsUnread ? { markedUnread: true } : {}),
+  };
 }
 
 /** Por qué rechazó WhatsApp un envío, si lo dice. */
