@@ -1,4 +1,5 @@
 import type { Sql } from "postgres";
+import { conPlazo } from "@omni/shared";
 import {
   backoffDelay,
   type EnqueueOptions, type JobContext, type JobHandler, type JobId,
@@ -33,8 +34,9 @@ export interface PostgresJobQueueOptions {
    */
   readonly leaseSeconds?: number;
   /**
-   * Hasta cuándo se renueva. Un trabajo que tarda más es que se ha quedado
-   * colgado, y no puede tener parada su partición para siempre.
+   * Lo más que puede durar. Uno que tarda más es que se ha quedado colgado: se
+   * da por fallido, y deja libres su partición y su sitio. Sin soltar el sitio,
+   * cuatro descargas esperando a un teléfono que no contestaba pararon todas.
    */
   readonly maxRunSeconds?: number;
   /** Primera espera tras encontrar la cola vacía. Se duplica en cada vuelta sin trabajo. */
@@ -436,9 +438,7 @@ export class PostgresJobQueue implements JobQueue {
      * los sesenta segundos lo cogía otro consumidor y empezaba a subirlo TAMBIÉN,
      * con lo que los dos iban más lentos, y a los otros sesenta un tercero.
      */
-    const limite = Date.now() + this.#maxRunSeconds * 1000;
     const renovar = setInterval(() => {
-      if (Date.now() > limite) { clearInterval(renovar); return; }
       // Solo si sigue siendo NUESTRO: una renovación que se cruzara con el final
       // de este intento volvería a arrendar un trabajo que ya espera el siguiente.
       void this.#sql`
@@ -448,7 +448,8 @@ export class PostgresJobQueue implements JobQueue {
     renovar.unref();
     try {
       ctx = { ...ctx, enqueuedAt: toMillis(row.enqueued_at) };
-      await handler(row.payload, ctx);
+      await conPlazo(handler(row.payload, ctx), this.#maxRunSeconds * 1000,
+        `no terminó en ${this.#maxRunSeconds} segundos`);
       await this.#sql`DELETE FROM omni_job WHERE id = ${row.id}`;
       return null;
     } catch (err) {

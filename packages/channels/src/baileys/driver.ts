@@ -8,7 +8,7 @@ import makeWASocket, {
   type WAMessage, type WAMessageKey, type WASocket,
 } from "baileys";
 import {
-  capabilitySet, ColasPorClave, deliveryStates, MapaAcotado, Memoria, OmniError, parseAddress, tryParseAddress,
+  capabilitySet, ColasPorClave, conPlazo, deliveryStates, MapaAcotado, Memoria, OmniError, parseAddress, tryParseAddress,
   type Address, type ChannelDescriptor, type DeliveryState, type LineId,
 } from "@omni/shared";
 import {
@@ -191,6 +191,8 @@ export interface BaileysOptions {
   readonly linkWaitMs?: number;
   /** Cuánto se espera antes de poner al día los ajustes y pedir las claves que falten. Ver `ajustes.ts`. */
   readonly ajustesMs?: number;
+  /** Cuánto se espera a que el teléfono vuelva a subir un fichero que WhatsApp ya no tiene. */
+  readonly reenvioMs?: number;
 }
 
 export class BaileysDriver extends EventEmitterBase implements ChannelDriver {
@@ -206,6 +208,7 @@ export class BaileysDriver extends EventEmitterBase implements ChannelDriver {
   readonly #credsDebounceMs: number;
   readonly #linkWaitMs: number;
   readonly #ajustesMs: number | undefined;
+  readonly #reenvioMs: number;
   readonly #logger: RegistroBaileys | null;
 
   constructor(opts: BaileysOptions = {}) {
@@ -220,6 +223,7 @@ export class BaileysDriver extends EventEmitterBase implements ChannelDriver {
     this.#credsDebounceMs = opts.credsDebounceMs ?? 1000;
     this.#linkWaitMs = opts.linkWaitMs ?? 8000;
     this.#ajustesMs = opts.ajustesMs;
+    this.#reenvioMs = opts.reenvioMs ?? 60_000;
     this.#logger = opts.logger ?? null;
   }
 
@@ -1550,6 +1554,17 @@ export class BaileysDriver extends EventEmitterBase implements ChannelDriver {
     };
   }
 
+  /**
+   * Le pide al teléfono que vuelva a subir un fichero que WhatsApp ya no tiene.
+   *
+   * Con plazo. Baileys espera la respuesta sin límite, y un teléfono apagado, o
+   * que tampoco lo tiene, no contesta nunca: el 25 de diciembre de 2026 cuatro
+   * esperas así pararon todas las descargas, también las de lo recién llegado.
+   */
+  #resubir(socket: WASocket): WASocket["updateMediaMessage"] {
+    return (m) => conPlazo(socket.updateMediaMessage(m), this.#reenvioMs, "el teléfono no ha vuelto a subir el fichero");
+  }
+
   async downloadMedia(lineId: LineId, raw: unknown): Promise<DownloadedMedia | null> {
     const { socket } = this.#require(lineId);
     const m = mensajeGuardado(raw);
@@ -1583,16 +1598,19 @@ export class BaileysDriver extends EventEmitterBase implements ChannelDriver {
        * URL completa; si no, el de siempre, con la ruta de `directPath`.
        */
       const host = hostDeMedio(nodo?.url);
+      // Sin `url`, Baileys dice que no es un fichero, aunque con la ruta le baste. Así
+      // viene la segunda versión de un vídeo que se manda en dos formatos.
+      if (nodo?.directPath && !nodo.url) nodo.url = `https://${HOST_DE_MEDIOS}${nodo.directPath}`;
       const bajar = (h: string) => downloadMediaMessage(m, "buffer", { host: h }, {
         // Baileys escribe por aquí; sin un registro mudo saca ruido por consola
         // en cada medio que llega.
         logger: REGISTRO_MUDO,
         /*
          * `reuploadRequest` es lo que salva los medios viejos: si el servidor
-         * ya no tiene el fichero, Baileys pide al remitente que lo vuelva a
+         * ya no tiene el fichero, Baileys pide al teléfono que lo vuelva a
          * subir. Sin eso, cualquier medio de hace unos días da 404.
          */
-        reuploadRequest: socket.updateMediaMessage,
+        reuploadRequest: this.#resubir(socket),
       });
       try {
         bytes = new Uint8Array(await bajar(host));
@@ -1644,7 +1662,7 @@ export class BaileysDriver extends EventEmitterBase implements ChannelDriver {
       const host = hostDeMedio(nodo.url);
       const bytes = await downloadMediaMessage(comoAudio, "buffer", { host }, {
         logger: REGISTRO_MUDO,
-        reuploadRequest: socket.updateMediaMessage,
+        reuploadRequest: this.#resubir(socket),
       });
       return {
         bytes: new Uint8Array(bytes),

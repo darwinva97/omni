@@ -1,8 +1,26 @@
 import { describe, it, expect } from "vitest";
-import { S3Storage } from "./s3.js";
+import { cabeceraDeNombre, S3Storage } from "./s3.js";
 
 // Firmar una URL es local: no hace falta un servidor S3 para estas pruebas.
 const base = { bucket: "medios", region: "us-east-1", accessKeyId: "clave", secretAccessKey: "secreto-de-prueba" };
+
+describe("el nombre de un documento", () => {
+  const nombre = (cabecera: string) => decodeURIComponent(cabecera.split("filename*=UTF-8''")[1]!);
+
+  it("entra en una cabecera con cualquier carácter, y no se pierde", () => {
+    // Una tilde suelta, como la manda un iPhone, y un guion largo: no se subían.
+    for (const n of ["Cotizacio\u0301n – final.pdf", "año “nuevo” 🎉.docx", "50% (1)*'.xlsx", "plan.pdf"]) {
+      const cabecera = cabeceraDeNombre(n);
+      expect(cabecera).toMatch(/^[\x20-\x7e]+$/);
+      expect(nombre(cabecera)).toBe(n);
+    }
+    expect(cabeceraDeNombre("Cotizacio\u0301n – \"final\".pdf")).toContain('filename="Cotizacion _ _final_.pdf"');
+  });
+
+  it("medio emoji cortado no lo tumba", () => {
+    expect(nombre(cabeceraDeNombre("foto \ud83c.jpg"))).toBe("foto _.jpg");
+  });
+});
 
 describe("almacén S3", () => {
   it("firma contra el endpoint cuando no hay uno público", async () => {

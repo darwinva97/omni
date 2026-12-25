@@ -859,7 +859,7 @@ export class EngineRuntime {
         await conReintentos(() => this.#identidades.aprender(lineId, parejasDe(e)));
         const guardado = await conReintentos(() => this.#mensajes.guardar(e, propio, true));
         if (!guardado?.nuevo) continue;
-        await this.#aparte(e, "pedir su fichero", () => this.#medios.pedirFichero(e, guardado));
+        await this.#aparte(e, "pedir su fichero", () => this.#medios.pedirFichero(e, guardado, true));
         porChat.set(guardado.chat.value, (porChat.get(guardado.chat.value) ?? 0) + 1);
       } catch (error) {
         // Uno que no se puede guardar no puede dejar fuera a los demás.

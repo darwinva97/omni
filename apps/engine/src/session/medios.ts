@@ -18,6 +18,15 @@ import type { DatosDeMensaje, MensajeGuardado } from "./mensajes.js";
 export const INBOUND_MEDIA_QUEUE = "inbound-media";
 
 /**
+ * Los del historial, aparte.
+ *
+ * Al volver a enlazar una línea llegan por miles, y muchos WhatsApp ya no los
+ * tiene: el teléfono los tiene que subir otra vez, si está encendido. En la
+ * misma cola, la foto que alguien acaba de mandar esperaba detrás de todos.
+ */
+export const HISTORY_MEDIA_QUEUE = "history-media";
+
+/**
  * Las fotos de perfil se traen en su propia cola.
  *
  * La URL que da WhatsApp caduca en horas, así que hay que DESCARGARLA, y eso
@@ -38,6 +47,8 @@ export interface InboundMediaJob {
   /** El identificador de Omni. El nodo original se lee de su fila. */
   readonly messageId: string;
   readonly providerMessageId: string;
+  /** Las veces que se ha dejado para luego porque la línea no estaba conectada. */
+  readonly esperas?: number;
 }
 
 /** Los tipos de mensaje que llevan fichero detrás. */
@@ -45,6 +56,16 @@ const CON_FICHERO: ReadonlySet<string> = new Set(["image", "video", "audio", "do
 
 /** Una foto de perfil cambia cada mucho: no se vuelve a mirar hasta pasada una semana. */
 const FOTO_VALE_MS = 7 * 24 * 3600 * 1000;
+
+/** Lo del historial no corre prisa, y su teléfono puede estar apagado un rato. */
+const REINTENTOS = {
+  [INBOUND_MEDIA_QUEUE]: { maxAttempts: 4, backoffMs: 5000 },
+  [HISTORY_MEDIA_QUEUE]: { maxAttempts: 8, backoffMs: 60_000 },
+} as const;
+type ColaDeFicheros = keyof typeof REINTENTOS;
+
+/** Cuántas veces se espera a que la línea vuelva antes de contarlo como fallo: unos cuatro días. */
+const ESPERAS_MAX = 100;
 
 /** Cuánto vale una URL firmada que sale en un evento. */
 const URL_VALE_S = 3600;
@@ -71,13 +92,9 @@ export class Medios {
 
   arrancar(concurrency: number): void {
     const { queue, db } = this.#deps;
-    this.#trabajadores.push(
-      // Poca concurrencia: son fotos, y traerlas no debe competir con enviar.
-      queue.process<AvatarJob>(AVATAR_QUEUE, (job) => this.#descargarFoto(job), { concurrency: 2 }),
-      queue.process<InboundMediaJob>(INBOUND_MEDIA_QUEUE, (job) => this.#descargarFichero(job), {
-        // Menos que el envío: son ficheros, y saturar la red de la línea
-        // perjudica a los mensajes.
-        concurrency: Math.max(1, Math.floor(concurrency / 2)),
+    const ficheros = (cola: ColaDeFicheros, simultaneos: number): Subscription =>
+      queue.process<InboundMediaJob>(cola, (job) => this.#descargarFichero(job, cola), {
+        concurrency: simultaneos,
         onDead: async (payload, _ctx, error) => {
           const { lineId, messageId } = payload as InboundMediaJob;
           // El mensaje se queda sin fichero, pero con el motivo escrito: un
@@ -91,7 +108,14 @@ export class Medios {
             key: { id: m.id, remoteJid: m.chatId, fromMe: m.fromMe }, chatId: m.chatId, messageId, mediaError,
           });
         },
-      }),
+      });
+    this.#trabajadores.push(
+      // Poca concurrencia: son fotos, y traerlas no debe competir con enviar.
+      queue.process<AvatarJob>(AVATAR_QUEUE, (job) => this.#descargarFoto(job), { concurrency: 2 }),
+      // Menos que el envío: son ficheros, y saturar la red de la línea
+      // perjudica a los mensajes.
+      ficheros(INBOUND_MEDIA_QUEUE, Math.max(1, Math.floor(concurrency / 2))),
+      ficheros(HISTORY_MEDIA_QUEUE, 2),
     );
   }
 
@@ -108,18 +132,20 @@ export class Medios {
    * mensaje que aún no existe y la descarga se perdería sin dejar rastro. En la
    * cola va su identificador y no el nodo entero, que ya está en la fila.
    */
-  async pedirFichero(e: EventEnvelope, m: MensajeGuardado): Promise<void> {
+  async pedirFichero(e: EventEnvelope, m: MensajeGuardado, delHistorial = false): Promise<void> {
     const d = e.data as DatosDeMensaje;
     if (!m.nuevo || !CON_FICHERO.has(d.kind ?? "text")) return;
     await this.#encolarFichero({
       lineId: e.lineId, orgId: e.orgId, messageId: m.id, providerMessageId: d.key.id,
-    }, "");
+    }, "", delHistorial ? HISTORY_MEDIA_QUEUE : INBOUND_MEDIA_QUEUE);
   }
 
-  async #encolarFichero(job: InboundMediaJob, intento: string): Promise<void> {
-    await this.#deps.queue.enqueue<InboundMediaJob>(INBOUND_MEDIA_QUEUE, job, {
+  async #encolarFichero(
+    job: InboundMediaJob, intento: string, cola: ColaDeFicheros = INBOUND_MEDIA_QUEUE, enMs = 0,
+  ): Promise<void> {
+    await this.#deps.queue.enqueue<InboundMediaJob>(cola, job, {
       idempotencyKey: `media:${job.lineId}:${job.providerMessageId}${intento}`,
-      maxAttempts: 4, backoffMs: 5000,
+      ...REINTENTOS[cola], ...(enMs > 0 ? { runAt: Date.now() + enMs } : {}),
     });
   }
 
@@ -147,11 +173,23 @@ export class Medios {
     return true;
   }
 
-  async #descargarFichero(job: InboundMediaJob): Promise<void> {
+  async #descargarFichero(job: InboundMediaJob, cola: ColaDeFicheros): Promise<void> {
     const driver = await this.#deps.driverDe(job.lineId);
     // El transporte no sabe traer medios. No es un fallo del trabajo: no tiene
     // sentido reintentarlo cuatro veces ni mandarlo a la cola muerta.
     if (!driver.downloadMedia) return;
+
+    /*
+     * Sin conexión no es que falle: es pronto. Al reiniciar, la cola arranca
+     * antes que las líneas, y cada reinicio gastaba un intento de todos los
+     * pendientes; con la línea caída un minuto, se agotaban.
+     */
+    const esperas = job.esperas ?? 0;
+    if (esperas < ESPERAS_MAX && driver.status(job.lineId as LineId).state !== "connected") {
+      await this.#encolarFichero({ ...job, esperas: esperas + 1 }, `:espera:${esperas + 1}`, cola,
+        Math.min(15_000 * 2 ** Math.min(esperas, 10), 3600_000));
+      return;
+    }
 
     const suyo = and(eq(messageTable.lineId, job.lineId), eq(messageTable.id, job.messageId));
     const [m] = await this.#deps.db

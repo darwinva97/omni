@@ -7,6 +7,21 @@ import { OmniError } from "@omni/shared";
 import { MAX_OBJECT_BYTES, type PutOptions, type Storage, type StoredObject } from "./port.js";
 
 /**
+ * El nombre del fichero, para quien lo descargue.
+ *
+ * Una cabecera solo admite ASCII. Con un guion largo o una tilde suelta —así las
+ * manda un iPhone— el fichero no se llegaba a subir, y el documento salía para
+ * siempre como «No se pudo descargar». El nombre de verdad va en `filename*`
+ * (RFC 6266), que es el que usan los navegadores.
+ */
+export function cabeceraDeNombre(nombre: string): string {
+  const simple = nombre.normalize("NFKD").replace(/\p{M}/gu, "").replace(/[^\x20-\x7e]|["\\]/g, "_");
+  const entero = encodeURIComponent(nombre.replace(/\p{Surrogate}/gu, "_"))
+    .replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+  return `attachment; filename="${simple}"; filename*=UTF-8''${entero}`;
+}
+
+/**
  * Almacén compatible con S3: AWS, Cloudflare R2, Backblaze B2 o MinIO.
  *
  * El bucket debe ser PRIVADO. El acceso va siempre por URL firmada con
@@ -49,7 +64,7 @@ export class S3Storage implements Storage {
     }
     await this.#client.send(new PutObjectCommand({
       Bucket: this.#bucket, Key: key, Body: bytes, ContentType: opts.mimeType,
-      ...(opts.fileName ? { ContentDisposition: `attachment; filename="${opts.fileName}"` } : {}),
+      ...(opts.fileName ? { ContentDisposition: cabeceraDeNombre(opts.fileName) } : {}),
     }));
     return {
       key, size: bytes.byteLength, mimeType: opts.mimeType,

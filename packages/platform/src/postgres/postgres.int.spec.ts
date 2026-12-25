@@ -163,21 +163,21 @@ run("un trabajo más largo que su arrendamiento", () => {
     await sqlB.end({ timeout: 5 });
   }, 15_000);
 
-  it("si se queda colgado, deja de renovarse y otro lo recoge", async () => {
+  it("si se queda colgado, suelta su sitio y su partición: sale lo siguiente, y él se reintenta", async () => {
+    // Cuatro descargas esperando a un teléfono que no contestaba pararon todas las demás.
     const own = testSql();
     const cola = new PostgresJobQueue(own, { leaseSeconds: 1, maxRunSeconds: 1, idleListeningMs: 1000 });
-    const intentos: number[] = [];
-    let soltar!: () => void;
-    const colgado = new Promise<void>((r) => { soltar = r; });
-    const sub = cola.process("q_colgada", async (_p, ctx) => {
-      intentos.push(ctx.attempt);
-      if (ctx.attempt === 1) await colgado;
-    }, { concurrency: 2 });
-    await cola.enqueue("q_colgada", {}, { partitionKey: "linea" });
+    const intentos: string[] = [];
+    const sub = cola.process<{ id: string }>("q_colgada", async ({ id }, ctx) => {
+      intentos.push(`${id} ${ctx.attempt}`);
+      if (id === "colgado" && ctx.attempt === 1) await new Promise(() => {});
+    }, { concurrency: 1 });
+    await cola.enqueue("q_colgada", { id: "colgado" }, { partitionKey: "linea", backoffMs: 300 });
+    await cola.enqueue("q_colgada", { id: "siguiente" }, { partitionKey: "linea" });
     const limite = Date.now() + 8000;
-    while (intentos.length < 2 && Date.now() < limite) await new Promise((r) => setTimeout(r, 25));
-    expect(intentos).toEqual([1, 2]);
-    soltar();
+    while (intentos.length < 3 && Date.now() < limite) await new Promise((r) => setTimeout(r, 25));
+    expect(intentos).toEqual(["colgado 1", "siguiente 1", "colgado 2"]);
+    // Y parar no se queda esperándolo.
     await sub.stop();
     expect(await cola.depth("q_colgada")).toBe(0);
     await cola.close();

@@ -706,7 +706,7 @@ run("mensajes", () => {
     const pedidos: string[] = [];
     const encolar = queue.enqueue.bind(queue);
     queue.enqueue = ((cola: string, carga: { providerMessageId?: string }, o: never) => {
-      if (cola === "inbound-media") pedidos.push(carga.providerMessageId!);
+      if (cola === "history-media") pedidos.push(carga.providerMessageId!);
       return encolar(cola, carga, o);
     }) as typeof queue.enqueue;
     const historial = { contacts: [], messages: [
@@ -782,6 +782,40 @@ run("mensajes", () => {
     ] });
     await quieto();
     expect(await mensaje("B0")).toMatchObject({ body: "de hace un mes", timestamp: new Date(T0 - 30 * 86400_000) });
+  });
+});
+
+run("ficheros", () => {
+  it("con la línea caída no se gasta un intento: se deja para luego", async () => {
+    // La cola arranca antes que las líneas, y cada reinicio gastaba uno de todos los pendientes.
+    let bajadas = 0;
+    driver.downloadMedia = async () => (++bajadas === 1 ? null : { bytes: Buffer.from("foto"), mimeType: "image/jpeg" });
+    await llegan(ana.mensaje(YO, ana.lid, "F1", { imageMessage: { mimetype: "image/jpeg" } }));
+    const { id } = (await mensaje("F1"))!;
+    type Trabajo = { cola: string; carga: { messageId: string; esperas?: number }; runAt: number | undefined };
+    const trabajos: Trabajo[] = [];
+    const encolar = queue.enqueue.bind(queue);
+    queue.enqueue = ((cola: string, carga: Trabajo["carga"], o: { runAt?: number }) => {
+      trabajos.push({ cola, carga, runAt: o.runAt });
+      return encolar(cola, carga, o);
+    }) as typeof queue.enqueue;
+    const hasta = async (n: number) => { for (let i = 0; i < 200 && trabajos.length < n; i++) await new Promise((r) => setTimeout(r, 10)); };
+
+    fake.emitConnection({ connection: "close" });
+    await runtime.reintentarMedio(LINE, id);
+    await hasta(2);
+    expect(trabajos).toMatchObject([
+      { cola: "inbound-media", carga: { messageId: id } }, { cola: "inbound-media", carga: { messageId: id, esperas: 1 } },
+    ]);
+    expect(trabajos[1]!.runAt! - Date.now()).toBeGreaterThan(10_000);
+    expect(bajadas).toBe(1);
+    expect((await mensaje("F1"))!.failureReason).toBeNull();
+
+    // Cuando toca, con la línea ya de vuelta, se baja.
+    fake.emitConnection({ connection: "open" });
+    await encolar("inbound-media", trabajos[1]!.carga);
+    for (let i = 0; i < 200 && !(await mensaje("F1"))!.mediaKey; i++) await new Promise((r) => setTimeout(r, 10));
+    expect(await mensaje("F1")).toMatchObject({ mediaMime: "image/jpeg", mediaSize: 4 });
   });
 });
 
